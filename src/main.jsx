@@ -1,0 +1,23 @@
+import React from 'react';
+import { createRoot } from 'react-dom/client';
+import App from './App.jsx';
+import './style.css';
+import './mobile.css';
+import './joints.css';
+import './delete.css';
+import './hierarchy.css';
+import './transform.css';
+import './snap-overlay.css';
+import './snap-edit.css';
+import './color-editor.css';
+import './material-editor.css';
+import './library-actions.css';
+import './view-cube.css';
+import './beimeiji-theme.css';
+import './model-simplifier.css';
+import './measurement.css';
+import './process-simulation.css';
+import './process-log.css';
+import './tcp.css';
+
+createRoot(document.getElementById('root')).render(<App />);

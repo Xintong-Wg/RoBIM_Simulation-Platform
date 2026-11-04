@@ -1,0 +1,19 @@
+.process-log { position: absolute; left: 14px; bottom: 14px; z-index: 5; width: min(510px, calc(100% - 28px)); border: 1px solid #ffffffb8; border-radius: 10px; background: #ffffffc9; color: #243442; box-shadow: 0 8px 28px #26394e29; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); overflow: hidden; }
+.process-log-bar { min-height: 42px; display: flex; align-items: center; gap: 6px; padding: 5px 8px; }
+.process-log-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 7px; border: 0; background: transparent; color: inherit; text-align: left; }
+.process-log-toggle > svg:first-child { color: #f97316; flex: none; }
+.process-log-toggle strong { font-size: 11px; white-space: nowrap; }
+.process-log-toggle span { flex: 1; color: #64748b; font: 10px 'IBM Plex Mono', monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.process-log-toggle > svg:last-child { color: #64748b; flex: none; }
+.process-log-run { flex: none; display: flex; align-items: center; gap: 5px; border: 1px solid #fdba74; border-radius: 6px; padding: 6px 8px; background: #fff7ed; color: #c2410c; font-size: 10px; font-weight: 600; }
+.process-log-run:hover { background: #ffedd5; }
+.process-log-body { max-height: min(350px, 46vh); overflow: auto; border-top: 1px solid #cbd5e1aa; padding: 5px 9px 9px; }
+.process-log-entry { display: grid; grid-template-columns: 54px 73px minmax(0, 1fr); align-items: start; gap: 7px; padding: 8px 4px; border-bottom: 1px solid #ffffffba; font-size: 10px; line-height: 1.55; }
+.process-log-entry time { color: #94a3b8; font: 9px 'IBM Plex Mono', monospace; padding-top: 2px; }
+.process-log-section { font-weight: 600; color: #334155; }
+.process-log-entry p { margin: 0; overflow-wrap: anywhere; }
+.process-log-entry.success p { color: #166534; }
+.process-log-entry.warning p { color: #a16207; }
+.process-log-entry.error p { color: #b91c1c; }
+.process-log-empty { padding: 18px 10px; color: #64748b; font-size: 11px; line-height: 1.6; }
+@media (max-width: 680px) { .process-log { left: 8px; bottom: 8px; width: calc(100% - 16px); } .process-log-body { max-height: 220px; } .process-log-entry { grid-template-columns: 48px 64px minmax(0, 1fr); gap: 4px; } }

@@ -1,0 +1,1 @@
+.snap-proximity-label{position:absolute;z-index:2;transform:translate(-50%,-145%);pointer-events:none;white-space:nowrap;padding:5px 8px;border:1px solid #f487d1;border-radius:14px;background:#2c2337e8;color:#ffe3f5;box-shadow:0 3px 12px #1e132a44;font:600 11px 'IBM Plex Mono',monospace}.snap-proximity-label[hidden]{display:none}

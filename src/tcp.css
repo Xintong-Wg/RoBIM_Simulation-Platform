@@ -1,0 +1,35 @@
+.tcp-context-backdrop { position: fixed; inset: 0; z-index: 9; }
+.tcp-context-menu { position: fixed; min-width: 138px; padding: 5px; border: 1px solid #d4d4d8; border-radius: 8px; background: #fff; box-shadow: 0 12px 32px #0f172a30; }
+.tcp-context-menu button { width: 100%; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: #334155; text-align: left; font-size: 12px; cursor: pointer; }
+.tcp-context-menu button:hover { background: #fff7ed; color: #c2410c; }
+.tcp-dialog { display: flex; flex-direction: column; gap: 14px; width: min(1020px, calc(100vw - 30px)); max-height: min(90vh, 850px); padding: 22px; border: 1px solid #ffffffae; border-radius: 16px; background: #fffffff8; box-shadow: 0 20px 60px #0f172a2e; }
+.tcp-dialog-body { display: grid; grid-template-columns: minmax(320px, 1.5fr) minmax(260px, 1fr); gap: 16px; min-height: 0; overflow: hidden; }
+.tcp-preview { position: relative; min-height: 420px; border: 1px solid #d4d4d8; border-radius: 9px; overflow: hidden; background: #e7edf0; }
+.tcp-preview-canvas { position: absolute; inset: 0; }
+.tcp-preview-canvas canvas { width: 100%; height: 100%; display: block; }
+.tcp-preview-hint { position: absolute; left: 10px; bottom: 10px; padding: 6px 9px; border-radius: 5px; background: #ffffffd9; color: #475569; font-size: 10px; pointer-events: none; }
+.tcp-preview-axis-legend { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 8px; padding: 6px 9px; border-radius: 5px; background: #ffffffde; font-size: 10px; font-weight: 700; pointer-events: none; }
+.tcp-preview-axis-legend .axis-x, .tcp-axis-control.axis-x { color: #dc2626; }
+.tcp-preview-axis-legend .axis-y, .tcp-axis-control.axis-y { color: #2563eb; }
+.tcp-preview-axis-legend .axis-z, .tcp-axis-control.axis-z { color: #16a34a; }
+.tcp-editor-fields { min-height: 0; overflow: auto; padding-right: 4px; }
+.tcp-tool-heading { display: flex; align-items: center; justify-content: space-between; color: #334155; font-size: 12px; }
+.tcp-tool-heading button, .tcp-pick-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 7px 9px; border: 1px solid #d4d4d8; border-radius: 6px; background: #fff; color: #475569; font-size: 10px; cursor: pointer; }
+.tcp-tool-list { max-height: 110px; overflow: auto; margin: 8px 0 13px; border: 1px solid #e4e4e7; border-radius: 7px; }
+.tcp-tool-row { display: flex; align-items: center; border-bottom: 1px solid #f4f4f5; }
+.tcp-tool-row.active { background: #fff7ed; }
+.tcp-tool-row button { padding: 8px; border: 0; background: transparent; color: #475569; cursor: pointer; }
+.tcp-tool-row button:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+.tcp-tool-row.active button:first-child { color: #c2410c; font-weight: 600; }
+.tcp-pick-actions { display: flex; gap: 6px; margin: 12px 0; }
+.tcp-pick-actions button { flex: 1; }
+.tcp-pick-actions button.active { border-color: #f97316; background: #ffedd5; color: #c2410c; }
+.tcp-vector { margin: 10px 0; color: #64748b; font-size: 10px; }
+.tcp-vector > div { display: flex; flex-direction: column; gap: 5px; margin-top: 5px; }
+.tcp-axis-control { min-width: 0; display: grid; grid-template-columns: 140px minmax(0, 1fr); align-items: center; gap: 7px; }
+.tcp-axis-control label { min-width: 0; display: flex; align-items: center; gap: 4px; font-weight: 600; }
+.tcp-axis-control label span:first-child { min-width: 31px; }
+.tcp-axis-control label span:last-child { color: #94a3b8; font-weight: 400; }
+.tcp-axis-control input[type="text"] { width: 78px; min-width: 0; height: 28px; padding: 0 5px; border: 1px solid #d4d4d8; border-radius: 5px; color: #334155; font-size: 11px; }
+.tcp-axis-control input[type="range"] { width: 100%; min-width: 0; margin: 0; accent-color: currentColor; cursor: pointer; }
+@media (max-width: 700px) { .tcp-dialog { padding: 14px; } .tcp-dialog-body { grid-template-columns: 1fr; overflow: auto; } .tcp-preview { min-height: 270px; } }

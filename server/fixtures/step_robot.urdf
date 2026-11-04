@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<robot name="step_import_fixture">
+  <link name="body">
+    <visual>
+      <geometry>
+        <mesh filename="package://fixture/meshes/IRB4600_40kg-255_LINK6_CAD_rev04.STEP"/>
+      </geometry>
+    </visual>
+  </link>
+</robot>
