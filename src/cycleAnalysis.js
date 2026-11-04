@@ -1,8 +1,8 @@
-import { isFixedCamera, operationPointSteps, operationPoints } from './processSimulation.js';
+import { isFixedCamera, operationPointSteps, operationPoints, operationZone } from './processSimulation.js';
 import { robotSystemForOperation } from './robotSystems.js';
 
 function sharesResource(first, second) {
-  if ((first.operation.zone || 'shared') === (second.operation.zone || 'shared')) return true;
+  if (operationZone(first.operation) === operationZone(second.operation)) return true;
   if (first.operation.robotId && first.operation.robotId === second.operation.robotId && (!first.operation.robotSystemId || !second.operation.robotSystemId || first.operation.robotSystemId === second.operation.robotSystemId)) return true;
   if (first.operation.workpieceId && first.operation.workpieceId === second.operation.workpieceId) return true;
   return first.axes.some(axis => second.axes.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName));

@@ -250,8 +250,8 @@ test('deleting a task preserves workpieces referenced by another task', () => {
 
 test('station runs independent zones together and locks shared zones', () => {
   const operations = [
-    { id: 'load', type: 'handling', zone: 'shared', robotId: 'robot-a', pointSpeedMmS: 10000 },
-    { id: 'cut', type: 'cutting', zone: 'shared', robotId: 'robot-b' },
+    { id: 'load', type: 'handling', zone: 'cell', robotId: 'robot-a', pointSpeedMmS: 10000 },
+    { id: 'cut', type: 'cutting', zone: 'cell', robotId: 'robot-b' },
     { id: 'unload', type: 'handling', zone: 'other', robotId: 'robot-c', pointSpeedMmS: 10000 },
   ];
   let process = scheduleStation({ ...emptyProcess(), operations, station: resetStation() });
@@ -260,6 +260,31 @@ test('station runs independent zones together and locks shared zones', () => {
   for (let index = 0; index < 6; index++) process = tickStation(process);
   assert.ok(process.station.completed.includes('load'));
   assert.ok(process.station.active.includes('cut'));
+});
+
+test('second part handling starts alongside first part cutting after its prerequisite completes', () => {
+  const workpieces = ['first', 'second'].map(id => ({ id, position: [0, 0, 0], thickness: 0.01, contours: [{ closed: true, points: [[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1]] }] }));
+  const operations = [
+    { id: 'carry-first', taskId: 'task', workpieceId: 'first', type: 'handling', zone: 'shared', robotId: 'handler', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50, pointSpeedMmS: 1000 },
+    { id: 'cut-first', taskId: 'task', workpieceId: 'first', type: 'cutting', zone: 'shared', robotId: 'cutter', dependsOn: 'carry-first', pointSpeedMmS: 10 },
+    { id: 'carry-second', taskId: 'task', workpieceId: 'second', type: 'handling', zone: 'shared', robotId: 'handler', dependsOn: 'carry-first', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50, pointSpeedMmS: 1000 },
+    { id: 'cut-second', taskId: 'task', workpieceId: 'second', type: 'cutting', zone: 'shared', robotId: 'cutter', dependsOn: 'carry-second', pointSpeedMmS: 10 },
+  ];
+  let process = scheduleStation({ ...emptyProcess(), tasks: [{ id: 'task', workpieceIds: ['first', 'second'] }], workpieces, operations });
+  assert.deepEqual(process.station.active, ['carry-first']);
+  const firstDuration = operationPointSteps(operations[0], process).reduce((total, steps) => total + steps, 0);
+  for (let index = 0; index < firstDuration; index++) process = tickStation(process);
+  assert.ok(process.station.completed.includes('carry-first'));
+  assert.deepEqual(process.station.active, ['cut-first', 'carry-second']);
+  assert.equal(stationSignals(process, operations[3]).blocked, true);
+});
+
+test('different process zones still serialize operations on the same robot', () => {
+  const operations = [
+    { id: 'carry', type: 'handling', workpieceId: 'first', robotId: 'same-robot' },
+    { id: 'cut', type: 'cutting', workpieceId: 'second', robotId: 'same-robot' },
+  ];
+  assert.deepEqual(scheduleStation({ ...emptyProcess(), operations }).station.active, ['carry']);
 });
 
 test('station serializes robots sharing an external rail axis', () => {

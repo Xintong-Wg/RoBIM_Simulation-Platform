@@ -9,7 +9,7 @@ import { ProcessInspector, ProcessTaskTree } from './ProcessPanel.jsx';
 import { ProcessLog } from './ProcessLog.jsx';
 import { TcpEditorDialog } from './TcpEditorDialog.jsx';
 import { buildProcessReport } from './processReport.js';
-import { advancePlaybackClock, collisionSettings, editablePointField, emptyProcess, handlingWorkpiecePositionAtTime, hasStaleActiveTrajectories, isFixedCamera, operationJointSampleAtTime, operationPointSteps, operationPoints, operationSegmentWeights, processTrajectoryVersion, resetStation, selectedOperations, tickStation } from './processSimulation.js';
+import { advancePlaybackClock, collisionSettings, editablePointField, emptyProcess, handlingWorkpiecePositionAtTime, hasStaleActiveTrajectories, isFixedCamera, operationJointSampleAtTime, operationPointSteps, operationPoints, operationSegmentWeights, operationZone, processTrajectoryVersion, resetStation, selectedOperations, tickStation } from './processSimulation.js';
 import { RAIL_ASSET_ID, railJoints, railParameters, railSnapPoints } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters, gantrySnapPoints } from '../parametricGantry.js';
 
@@ -267,7 +267,7 @@ export default function App() {
     lastStationStatus.current = signature;
     if (!station || station.state === 'idle') return;
     const active = scene.process.operations.filter(item => station.active?.includes(item.id)).map(item => item.name);
-    const message = station.state === 'running' ? `状态机运行中：${active.join('、')}。区域锁：${active.length ? scene.process.operations.filter(item => station.active.includes(item.id)).map(item => item.zone || 'shared').join('、') : '无'}。` : station.state === 'complete' ? '全部工序执行完成。' : station.state === 'paused' ? '仿真已暂停，关节保持当前位置。' : '状态机等待前置工序或资源释放。';
+    const message = station.state === 'running' ? `状态机运行中：${active.join('、')}。区域锁：${active.length ? scene.process.operations.filter(item => station.active.includes(item.id)).map(operationZone).join('、') : '无'}。` : station.state === 'complete' ? '全部工序执行完成。' : station.state === 'paused' ? '仿真已暂停，关节保持当前位置。' : '状态机等待前置工序或资源释放。';
     setProcessLogs(current => [...current, { id: crypto.randomUUID(), timestamp: Date.now(), section: '状态机', level: station.state === 'blocked' ? 'warning' : 'info', message }].slice(-200));
   }, [scene.process?.station?.state, scene.process?.station?.active, scene.process?.station?.completed, scene.id, workspaceTab]);
   const applyPlaybackPose = (process, fraction = 0) => {

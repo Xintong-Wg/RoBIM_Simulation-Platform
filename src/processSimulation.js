@@ -60,6 +60,11 @@ export function selectedOperations(process) {
   return process.operations.filter(operation => tasks.some(task => operation.taskId ? task.id === operation.taskId : task.id === 'legacy' || task.workpieceIds?.includes(operation.workpieceId)));
 }
 
+export function operationZone(operation) {
+  const zone = operation.zone?.trim();
+  return zone && zone !== 'shared' ? zone : operation.type === 'handling' ? '搬运区' : operation.type === 'cutting' ? '切割区' : operation.type === 'camera' ? '拍照区' : '共享区';
+}
+
 export function hasStaleActiveTrajectories(process, version = processTrajectoryVersion) {
   return selectedOperations(process).some(operation => process.trajectories?.[operation.id]?.version !== version);
 }
@@ -528,14 +533,14 @@ export function handlingWorkpiecePositionAtTime(operation, process, trajectory, 
 export function stationSignals(process, operation) {
   const state = process.station?.state || 'idle';
   const active = state === 'running' || state === 'paused' ? process.operations.filter(item => process.station.active?.includes(item.id)) : [];
-  const zones = active.map(item => item.zone || 'shared');
+  const zones = active.map(operationZone);
   const axes = process.trajectories?.[operation?.id]?.axes || [];
   return {
     start: state === 'running',
     cutting: active.some(item => item.type === 'cutting'),
     handling: active.some(item => item.type === 'handling'),
     lock: zones.length > 0,
-    blocked: Boolean(operation && !active.some(item => item.id === operation.id) && (zones.includes(operation.zone || 'shared') || active.some(item => item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId) || item.workpieceId && item.workpieceId === operation.workpieceId || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName))))),
+    blocked: Boolean(operation && !active.some(item => item.id === operation.id) && (zones.includes(operationZone(operation)) || active.some(item => item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId) || item.workpieceId && item.workpieceId === operation.workpieceId || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName))))),
     zones,
   };
 }
@@ -578,7 +583,7 @@ export function scheduleStation(process) {
     if (operation.dependsOn && process.operations.some(item => item.id === operation.dependsOn) && !completed.has(operation.dependsOn)) continue;
     const running = operations.filter(item => active.includes(item.id));
     const axes = process.trajectories?.[operation.id]?.axes || [];
-    if (running.some(item => (item.zone || 'shared') === (operation.zone || 'shared') || (item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId)) || (item.workpieceId && item.workpieceId === operation.workpieceId) || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName)))) continue;
+    if (running.some(item => operationZone(item) === operationZone(operation) || (item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId)) || (item.workpieceId && item.workpieceId === operation.workpieceId) || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName)))) continue;
     active.push(operation.id);
     elapsed[operation.id] = 0;
   }

@@ -27,6 +27,20 @@ test('cycle report respects dependencies and reports missing inverse kinematics'
   assert.equal(report.warnings.filter(item => item.includes('逆解轨迹')).length, 2);
 });
 
+test('cycle report overlaps first part cutting with second part handling', () => {
+  const operations = [
+    { ...operation('carry-first', 'shared', 'handler'), workpieceId: 'first' },
+    { ...operation('cut-first', 'shared', 'cutter', 'carry-first'), type: 'cutting', workpieceId: 'first' },
+    { ...operation('carry-second', 'shared', 'handler', 'carry-first'), workpieceId: 'second' },
+  ];
+  const workpieces = ['first', 'second'].map(id => ({ id, position: [0, 0, 0], thickness: 0.01, contours: [{ closed: true, points: [[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1]] }] }));
+  const report = analyzeTaskCycle({ ...emptyProcess(), workpieces, operations }, task);
+  assert.equal(report.rows.length, 3);
+  assert.equal(report.rows[1].startSeconds, report.rows[0].endSeconds);
+  assert.equal(report.rows[2].startSeconds, report.rows[0].endSeconds);
+  assert.ok(report.totalSeconds < report.rows.reduce((total, row) => total + row.durationSeconds, 0));
+});
+
 test('planned cutting cycle includes return home time and distance', () => {
   const workpiece = { id: 'part', thickness: 0.01, position: [0, 0, 0], contours: [{ closed: true, points: [[0, 0], [0.1, 0], [0.1, 0.1], [0, 0.1]] }] };
   const cutting = { id: 'cut', taskId: task.id, type: 'cutting', name: '切割', robotId: 'robot', workpieceId: workpiece.id, pointSpeedMmS: 100 };
