@@ -95,6 +95,31 @@ test('process geometry is hidden outside the process workspace', () => {
   viewport.dispose();
 });
 
+test('task visibility hides its workpiece and path without rebuilding trajectories', () => {
+  const scene = new THREE.Scene();
+  const viewport = createProcessViewport(scene);
+  const task = { id: 'task', workpieceIds: ['part'], visible: true };
+  const process = {
+    tasks: [task],
+    workpieces: [{ id: 'part', position: [0, 0, 0], thickness: 0.01, contours: [{ closed: true, points: [[0, 0], [0.1, 0], [0.1, 0.1]] }] }],
+    operations: [{ id: 'move', taskId: 'task', workpieceId: 'part', type: 'handling', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50 }],
+    trajectories: {},
+    station: { state: 'idle', active: [], elapsed: {} },
+  };
+  viewport.update(process);
+  const root = scene.children.find(item => item.userData.processViewportRoot);
+  const workpiece = root.children.find(item => item.userData.workpieceId === 'part');
+  const path = root.children.find(item => item.isLine);
+  assert.ok(path.visible);
+  viewport.update({ ...process, tasks: [{ ...task, visible: false }] });
+  assert.equal(workpiece.visible, false);
+  assert.equal(path.visible, false);
+  viewport.update({ ...process, workpieces: [{ ...process.workpieces[0], visible: false }] });
+  assert.equal(root.children.find(item => item.userData.workpieceId === 'part').visible, false);
+  assert.equal(root.children.find(item => item.isLine).visible, false);
+  viewport.dispose();
+});
+
 test('planned TCP XYZ frames are drawn and reused during playback updates', () => {
   const scene = new THREE.Scene();
   const viewport = createProcessViewport(scene);
@@ -122,5 +147,25 @@ test('planned TCP XYZ frames are drawn and reused during playback updates', () =
   assert.equal(root.children.find(child => child.isLineSegments), frames);
   assert.equal(root.children.find(child => child.isInstancedMesh), markers);
   assert.equal(frames.geometry.getAttribute('position').count, 36);
+  viewport.dispose();
+});
+
+test('planned transit markers and path use the reached TCP positions', () => {
+  const scene = new THREE.Scene();
+  const viewport = createProcessViewport(scene);
+  const operation = { id: 'move', type: 'handling', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50 };
+  const tcpPositions = [[0.02, 0, 0.08], [0, 0, 0], [0, 0, 0.05], [0.12, 0, 0.08], [0.1, 0, 0], [0.12, 0, 0.08]];
+  const segmentTcpPositions = [null, null, null, [[0, 0, 0.2], [0.12, 0, 0.2]]];
+  const process = { workpieces: [], operations: [operation], trajectories: { move: { tcpPositions, segmentTcpPositions } }, station: { state: 'idle', active: [], elapsed: {} } };
+  viewport.update(process);
+  const root = scene.children.find(item => item.children.some(child => child.isInstancedMesh));
+  const path = root.children.find(child => child.isLine);
+  const marker = root.children.find(child => child.isInstancedMesh);
+  const matrix = new THREE.Matrix4();
+  marker.getMatrixAt(0, matrix);
+  assert.ok(Math.abs(matrix.elements[12] - 0.02) < 1e-6);
+  assert.ok(Math.abs(path.geometry.getAttribute('position').getX(0) - 0.02) < 1e-6);
+  assert.ok(Array.from({ length: path.geometry.getAttribute('position').count }, (_, index) => path.geometry.getAttribute('position').getZ(index)).some(value => Math.abs(value - 0.2) < 1e-6));
+  assert.deepEqual(viewport.pointPosition('move', 3).toArray(), tcpPositions[3]);
   viewport.dispose();
 });

@@ -2,11 +2,12 @@ import { useState } from 'react';
 import { Box, Crosshair, Magnet, Move, Plus, Trash2, X } from 'lucide-react';
 import { BASE_HEIGHT, RAIL_ASSET_ID, RAIL_HEIGHT, RAIL_WIDTH, railJoints, railParameters } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters } from '../parametricGantry.js';
+import { MARKER_ASSET_ID, markerCapacity, markerHeight, markerKind, markerKinds, markerSize } from '../markerZone.js';
 import { componentLinks } from './componentLinks.js';
 import { ColorEditor } from './ColorEditor.jsx';
 import { materialTypes } from './materialAppearance.js';
 
-function NumberField({ value, onChange, min = -Infinity, max = Infinity, ariaLabel }) {
+export function NumberField({ value, onChange, min = -Infinity, max = Infinity, ariaLabel }) {
   const [draft, setDraft] = useState(null);
   const parse = raw => raw.trim() === '' ? null : Number(raw);
   return <input
@@ -39,7 +40,7 @@ function VectorFields({ label, values, onChange, sliders = false, factor = 1 }) 
   })}</div>;
 }
 
-function JointControls({ joints, values, onChange }) {
+export function JointControls({ joints, values, onChange }) {
   if (!joints?.length) return <div className="helper-text">此资源没有可调关节。</div>;
   return <div className="joint-controls"><div className="helper-text">调整轴值会立即更新三维场景。直线轴以毫米显示，旋转轴以角度显示。</div>{joints.map(joint => {
     const factor = joint.type === 'prismatic' ? 1000 : 180 / Math.PI;
@@ -59,6 +60,7 @@ export function InspectorPanel({ selected, asset, instances, activeTab, onTab, o
   const format = number => Number(number || 0).toFixed(3);
   const isRail = asset?.id === RAIL_ASSET_ID;
   const isGantry = asset?.id === GANTRY_ASSET_ID;
+  const isMarker = asset?.id === MARKER_ASSET_ID;
   const rail = railParameters(selected?.parameters);
   const gantry = gantryParameters(selected?.parameters);
   const joints = isRail ? railJoints(rail) : isGantry ? gantryJoints(gantry) : asset?.joints;
@@ -76,18 +78,19 @@ export function InspectorPanel({ selected, asset, instances, activeTab, onTab, o
   return <aside className={`inspector-panel ${mobileOpen ? 'mobile-open' : ''}`}>
     <div className="panel-top"><div className="panel-title">属性检查器</div><span className="inspector-kicker">INSPECTOR</span></div>
     {selected ? <>
-      <div className="selection-head"><div className="selection-icon"><Box size={22} /></div><div><small>已选组件 / {isRail || isGantry || asset?.urdf ? 'URDF' : 'MESH'}</small><input value={selected.name} onChange={event => onUpdate({ name: event.target.value })} aria-label="组件名称" /></div></div>
+      <div className="selection-head"><div className="selection-icon"><Box size={22} /></div><div><small>已选组件 / {isMarker ? '区域标记' : isRail || isGantry || asset?.urdf ? 'URDF' : 'MESH'}</small><input value={selected.name} onChange={event => onUpdate({ name: event.target.value })} aria-label="组件名称" /></div></div>
       <div className="tabs inspector-tabs"><button className={activeTab === 'properties' ? 'active' : ''} onClick={() => onTab('properties')}>属性</button><button className={activeTab === 'joints' ? 'active' : ''} onClick={() => onTab('joints')}>轴值 <b>{joints?.length || 0}</b></button><button className={activeTab === 'snaps' ? 'active' : ''} onClick={() => onTab('snaps')}>吸附点 <b>{selected.snapPoints?.length || 0}</b></button><button className={activeTab === 'states' ? 'active' : ''} onClick={() => onTab('states')}>状态</button></div>
       <div className="inspector-body" key={selected.id}>
-        {activeTab === 'properties' && <section className="component-section"><div className="section-heading">设备部件</div><div className="component-list">{links.map(link => <button key={link.name} className={selectedLink === link.name ? 'active' : ''} onClick={() => setActiveLink(link.name)}><Box size={14} /><span>{link.label}</span><code>{link.name}</code></button>)}</div><div className="component-help">选中部件后，在“吸附点”中添加绑定点。</div></section>}
+        {activeTab === 'properties' && !isMarker && <section className="component-section"><div className="section-heading">设备部件</div><div className="component-list">{links.map(link => <button key={link.name} className={selectedLink === link.name ? 'active' : ''} onClick={() => setActiveLink(link.name)}><Box size={14} /><span>{link.label}</span><code>{link.name}</code></button>)}</div><div className="component-help">选中部件后，在“吸附点”中添加绑定点。</div></section>}
         {activeTab === 'properties' && <>
           {isRail && <section><div className="section-heading">地轨参数</div><label className="field-label">行走长度 / mm<NumberField ariaLabel="行走长度 / mm" value={rail.lengthMm} min={1000} max={30000} onChange={lengthMm => onRailParameters({ lengthMm })} /></label><label className="field-label">底座数量<select aria-label="底座数量" value={rail.baseCount} onChange={event => onRailParameters({ baseCount: Number(event.target.value) })}><option value="1">1 个</option><option value="2">2 个</option><option value="3">3 个</option></select></label><div className="helper-text">Y 轴行走范围 0 ～ -{rail.lengthMm} mm；宽 {RAIL_WIDTH * 1000} mm，轨面高 {RAIL_HEIGHT * 1000} mm。底座厚 {BASE_HEIGHT * 1000} mm，顶部中心有吸附点。</div></section>}
           {isGantry && <section><div className="section-heading">龙门导轨参数</div>{[['axis1LengthMm', '1 轴行走长度', 1000, 50000], ['axis2LengthMm', '2 轴横向长度', 500, 15000], ['beamHeightMm', '横梁高度', 500, 8000], ['baseHeightMm', '底座高度', 300, 5000], ['modelLengthMm', '地轨模型长边长度', 1000, 50000]].map(([key, label, minimum, maximum]) => <label className="field-label" key={key}>{label} / mm<NumberField ariaLabel={`${label} / mm`} value={gantry[key]} min={minimum} max={maximum} onChange={value => onRailParameters({ [key]: value })} /></label>)}<div className="helper-text">1 轴沿 X 负方向行走，2 轴沿 Y 负方向横移。模型尺寸变化会同步到三维预览和 URDF 导出。</div></section>}
+          {isMarker && <section><div className="section-heading">标记区域</div><label className="field-label">区域属性<select aria-label="区域属性" value={markerKind(selected.markerType).value} onChange={event => onUpdate({ markerType: event.target.value, name: selected.name === markerKind(selected.markerType).label ? markerKind(event.target.value).label : selected.name })}>{markerKinds.map(kind => <option key={kind.value} value={kind.value}>{kind.label}</option>)}</select></label>{selected.markerType !== 'interference' && <label className="field-label">可容纳工件数<NumberField ariaLabel="可容纳工件数" value={markerCapacity(selected)} min={1} max={999} onChange={value => onUpdate({ markerCapacity: Math.max(1, Math.min(999, Math.floor(value))) })} /></label>}{['X', 'Y'].map((axis, index) => <label className="field-label" key={axis}>{axis} 方向范围 / mm<NumberField ariaLabel={`${axis} 方向范围 / mm`} value={Math.round(markerSize(selected.markerSize)[index] * 1000)} min={100} max={100000} onChange={value => onUpdate({ markerSize: markerSize(selected.markerSize).map((size, at) => at === index ? value / 1000 : size) })} /></label>)}{selected.markerType === 'interference' && <label className="field-label">Z 方向高度 / mm<NumberField ariaLabel="Z 方向高度 / mm" value={Math.round(markerHeight(selected) * 1000)} min={100} max={100000} onChange={value => onUpdate({ markerHeight: value / 1000 })} /></label>}<div className="helper-text">{selected.markerType === 'interference' ? '立方体底面位于标记位置，同一时刻仅允许一个机器人进入。' : '达到容量上限后，新工件会等待空位；上料区满时导入会提示。'} 点击下方按钮可从场景网格表面定位。</div><button className={`outline-button full ${snapEdit?.pointId === 'center' ? 'active' : ''}`} onClick={() => onSnapEdit('center')}><Magnet size={15} /> {snapEdit?.pointId === 'center' ? '结束中心点选取' : '选取中心吸附点'}</button></section>}
           <section><div className="section-heading">组件关系</div><label className="field-label">父组件<select value={selected.parentId || ''} onChange={event => onUpdate({ parentId: event.target.value || null, parentLink: null })}><option value="">世界坐标（独立）</option>{instances.filter(item => item.id !== selected.id && item.parentId !== selected.id).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>{selected.parentId && <div className="helper-text">当前挂载到 {instances.find(item => item.id === selected.parentId)?.name || selected.parentId}{selected.parentLink ? ` / ${selected.parentLink}` : ''}。选择世界坐标可解除挂载并保持当前位置。</div>}</section>
           <section><div className="section-heading">位姿</div><VectorFields label="位置 / 米" values={selected.position} onChange={position => onUpdate({ position })} /><VectorFields label="旋转 / °" values={selected.rotation} factor={180 / Math.PI} onChange={rotation => onUpdate({ rotation })} /></section>
           <section><div className="section-heading">资源信息</div><div className="info-row"><span>资源名称</span><strong>{asset?.name}</strong></div><div className="info-row"><span>来源格式</span><strong>{isRail || isGantry ? '参数化 URDF' : asset?.urdf ? 'URDF' : 'STL'}</strong></div><div className="info-row"><span>零位</span><strong>{selected.position.map(format).join(' / ')}</strong></div></section>
           <button className="danger-button" onClick={onRemove}><Trash2 size={15} /> 删除组件</button>
-          <section className="mesh-offset-section"><div className="section-heading">网格相对零点偏移</div><div className="helper-text">只移动部件网格，不改变组件零点、关节或吸附点；导出 URDF 时同步写入。</div><strong>{links.find(link => link.name === selectedLink)?.label} · {selectedLink}</strong><VectorFields label="偏移 / 米" values={selected.meshOffsets?.[selectedLink] || [0, 0, 0]} onChange={offset => onUpdate({ meshOffsets: { ...selected.meshOffsets, [selectedLink]: offset } })} /><button className="outline-button full" onClick={() => onUpdate({ meshOffsets: { ...selected.meshOffsets, [selectedLink]: [0, 0, 0] } })}>重置此部件偏移</button></section>
+          {!isMarker && <section className="mesh-offset-section"><div className="section-heading">网格相对零点偏移</div><div className="helper-text">只移动部件网格，不改变组件零点、关节或吸附点；导出 URDF 时同步写入。</div><strong>{links.find(link => link.name === selectedLink)?.label} · {selectedLink}</strong><VectorFields label="偏移 / 米" values={selected.meshOffsets?.[selectedLink] || [0, 0, 0]} onChange={offset => onUpdate({ meshOffsets: { ...selected.meshOffsets, [selectedLink]: offset } })} /><button className="outline-button full" onClick={() => onUpdate({ meshOffsets: { ...selected.meshOffsets, [selectedLink]: [0, 0, 0] } })}>重置此部件偏移</button></section>}
         </>}
         {activeTab === 'joints' && <JointControls joints={joints} values={selected.jointValues} onChange={(name, value) => onUpdate({ jointValues: { ...selected.jointValues, [name]: value } })} />}
         {activeTab === 'snaps' && <>

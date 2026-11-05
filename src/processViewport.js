@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { cameraSettings, editablePointField, operationPointSteps, operationPoints, stitchedContours, workpieceRotation } from './processSimulation.js';
+import { cameraSettings, editablePointField, operationPointSteps, operationPoints, stitchedContours, visibleOperation, visibleWorkpiece, workpieceRotation } from './processSimulation.js';
 import { cameraFrustum } from './virtualCamera.js';
 
 function contains(polygon, point) {
@@ -57,6 +57,7 @@ export function createProcessViewport(scene) {
   const pointBatches = new Map();
   const activeMarkers = new Map();
   const cameraClouds = new Map();
+  const operationVisuals = new Map();
   const renderedPoints = new Map();
   let renderedOperations = null;
   let renderedWorkpieces = null;
@@ -82,6 +83,7 @@ export function createProcessViewport(scene) {
         pointBatches.clear();
         activeMarkers.clear();
         cameraClouds.clear();
+        operationVisuals.clear();
         renderedPoints.clear();
         renderedOperations = process?.operations || null;
         renderedWorkpieces = process?.workpieces || null;
@@ -95,7 +97,11 @@ export function createProcessViewport(scene) {
         root.add(group);
       }
       if (rebuild) this.select(selectedId);
+      for (const [id, group] of workpieces) group.visible = visibleWorkpiece(process, id);
       for (const operation of process.operations || []) {
+        const visible = visibleOperation(process, operation);
+        if (rebuild) operationVisuals.set(operation.id, []);
+        const addVisual = object => { root.add(object); operationVisuals.get(operation.id).push(object); };
         let points = renderedPoints.get(operation.id);
         if (rebuild) {
           try { points = operationPoints(operation, process); } catch { continue; }
@@ -103,11 +109,13 @@ export function createProcessViewport(scene) {
         }
         if (!points.length) continue;
         if (rebuild) {
-          const geometry = new THREE.BufferGeometry().setFromPoints(points.map(point => new THREE.Vector3(...point.position)));
-          root.add(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: operation.type === 'cutting' ? '#fa7024' : operation.type === 'camera' ? '#06b6d4' : '#3477da', transparent: true, opacity: 0.8 })));
+          const trajectory = process.trajectories?.[operation.id];
+          const pointPositions = points.map((point, index) => trajectory?.tcpPositions?.[index] || point.position);
+          const pathPositions = pointPositions.flatMap((position, index) => [...(trajectory?.segmentTcpPositions?.[index] || []), position]);
+          const geometry = new THREE.BufferGeometry().setFromPoints(pathPositions.map(position => new THREE.Vector3(...position)));
+          addVisual(new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: operation.type === 'cutting' ? '#fa7024' : operation.type === 'camera' ? '#06b6d4' : '#3477da', transparent: true, opacity: 0.8 })));
           const axisPositions = [];
           const axisColors = [];
-          const trajectory = process.trajectories?.[operation.id];
           const defaultOrientation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), Math.PI);
           const directions = [new THREE.Vector3(0.065, 0, 0), new THREE.Vector3(0, 0.065, 0), new THREE.Vector3(0, 0, 0.065)];
           const colors = [[1, 0.2, 0.2], [0.25, 0.55, 1], [0.2, 0.9, 0.35]];
@@ -117,10 +125,10 @@ export function createProcessViewport(scene) {
           markers.renderOrder = 5;
           const matrix = new THREE.Matrix4();
           for (let index = 0; index < pointCount; index++) {
-            matrix.makeTranslation(...points[index].position);
+            matrix.makeTranslation(...pointPositions[index]);
             markers.setMatrixAt(index, matrix);
             markers.setColorAt(index, new THREE.Color(selectedPoint?.operationId === operation.id && selectedPoint.index === index ? '#f43f5e' : '#fbbf24'));
-            const origin = new THREE.Vector3(...points[index].position);
+            const origin = new THREE.Vector3(...pointPositions[index]);
             const orientation = trajectory?.tcpFrames?.[index] ? new THREE.Quaternion().fromArray(trajectory.tcpFrames[index]) : points[index].tcpQuaternion ? new THREE.Quaternion().fromArray(points[index].tcpQuaternion) : defaultOrientation;
             directions.forEach((direction, axis) => {
               axisPositions.push(...origin.toArray(), ...origin.clone().add(direction.clone().applyQuaternion(orientation)).toArray());
@@ -129,19 +137,19 @@ export function createProcessViewport(scene) {
           }
           markers.instanceMatrix.needsUpdate = true;
           markers.instanceColor.needsUpdate = true;
-          pointBatches.set(operation.id, { markers, points, operation });
-          root.add(markers);
+          pointBatches.set(operation.id, { markers, points, pointPositions, operation });
+          addVisual(markers);
           const axesGeometry = new THREE.BufferGeometry();
           axesGeometry.setAttribute('position', new THREE.Float32BufferAttribute(axisPositions, 3));
           axesGeometry.setAttribute('color', new THREE.Float32BufferAttribute(axisColors, 3));
-          root.add(new THREE.LineSegments(axesGeometry, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75 })));
+          addVisual(new THREE.LineSegments(axesGeometry, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75 })));
           if (operation.type === 'camera') {
             const settings = cameraSettings(operation);
             const frustum = cameraFrustum(operation);
             const depth = frustum.depth;
             const spread = frustum.halfWidth;
             const capturedPose = trajectory?.cameraResult?.pose;
-            const origin = new THREE.Vector3(...(capturedPose?.position || points[0].position));
+            const origin = new THREE.Vector3(...(capturedPose?.position || pointPositions[0]));
             const orientation = new THREE.Quaternion().fromArray(capturedPose?.quaternion || trajectory?.tcpFrames?.[0] || points[0].tcpQuaternion);
             const corners = settings.imagingType === 'line-laser' ? [[-spread, 0, depth], [spread, 0, depth]] : [[-spread, -spread, depth], [spread, -spread, depth], [spread, spread, depth], [-spread, spread, depth]];
             const segments = [];
@@ -158,8 +166,8 @@ export function createProcessViewport(scene) {
             if (corners.length === 4) for (const triangle of [[0, 1, 2], [0, 2, 3]]) for (const corner of triangle) faces.push(...toWorld(corners[corner]).toArray());
             const volumeGeometry = new THREE.BufferGeometry();
             volumeGeometry.setAttribute('position', new THREE.Float32BufferAttribute(faces, 3));
-            root.add(new THREE.Mesh(volumeGeometry, new THREE.MeshBasicMaterial({ color: '#22d3ee', transparent: true, opacity: capturedPose ? 0.5 : 0.1, side: THREE.DoubleSide, depthWrite: false })));
-            root.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(segments), new THREE.LineBasicMaterial({ color: '#06b6d4', transparent: true, opacity: 0.75, depthTest: false })));
+            addVisual(new THREE.Mesh(volumeGeometry, new THREE.MeshBasicMaterial({ color: '#22d3ee', transparent: true, opacity: capturedPose ? 0.5 : 0.1, side: THREE.DoubleSide, depthWrite: false })));
+            addVisual(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(segments), new THREE.LineBasicMaterial({ color: '#06b6d4', transparent: true, opacity: 0.75, depthTest: false })));
             const cloudGeometry = new THREE.BufferGeometry();
             const cloudPositions = capturedPose ? trajectory.cameraResult.positions : [];
             const cloudColors = capturedPose ? trajectory.cameraResult.colors : [];
@@ -169,22 +177,23 @@ export function createProcessViewport(scene) {
             const cloud = new THREE.Points(cloudGeometry, new THREE.PointsMaterial({ color: hasCloudColors ? '#ffffff' : '#22d3ee', vertexColors: hasCloudColors, size: 0.009, sizeAttenuation: true, depthTest: false }));
             cloud.visible = false;
             cameraClouds.set(operation.id, cloud);
-            root.add(cloud);
+            addVisual(cloud);
           }
           const activeMarker = new THREE.Mesh(new THREE.SphereGeometry(0.025, 12, 8), new THREE.MeshBasicMaterial({ color: '#f43f5e' }));
           activeMarker.visible = false;
           activeMarkers.set(operation.id, activeMarker);
-          root.add(activeMarker);
+          addVisual(activeMarker);
         }
+        for (const object of operationVisuals.get(operation.id) || []) if (object !== activeMarkers.get(operation.id) && object !== cameraClouds.get(operation.id)) object.visible = visible;
         const activeMarker = activeMarkers.get(operation.id);
         if (!activeMarker) continue;
-        activeMarker.visible = process.station?.state === 'running' && process.station.active?.includes(operation.id);
-        if (activeMarker.visible && !activeMarker.userData.wasVisible) activeMarker.position.set(...points[0].position);
+        activeMarker.visible = visible && process.station?.state === 'running' && process.station.active?.includes(operation.id);
+        if (activeMarker.visible && !activeMarker.userData.wasVisible) activeMarker.position.set(...(process.trajectories?.[operation.id]?.tcpPositions?.[0] || points[0].position));
         activeMarker.userData.wasVisible = activeMarker.visible;
         const cloud = cameraClouds.get(operation.id);
         if (cloud) {
           const steps = operationPointSteps(operation, process, process.trajectories?.[operation.id]);
-          cloud.visible = process.station?.completed?.includes(operation.id) || (process.station?.elapsed?.[operation.id] || 0) >= (steps[0] || 0) + (steps[1] || 0);
+          cloud.visible = visible && (process.station?.completed?.includes(operation.id) || (process.station?.elapsed?.[operation.id] || 0) >= (steps[0] || 0) + (steps[1] || 0));
         }
       }
     },
@@ -202,18 +211,18 @@ export function createProcessViewport(scene) {
       }
     },
     pickPoint(raycaster) {
-      const hit = raycaster.intersectObjects([...pointBatches.values()].map(batch => batch.markers))[0];
+      const hit = raycaster.intersectObjects([...pointBatches.values()].map(batch => batch.markers).filter(marker => marker.visible))[0];
       const batch = pointBatches.get(hit?.object.userData.operationId);
       return batch && hit.instanceId !== undefined ? { operationId: batch.operation.id, index: hit.instanceId, editable: Boolean(editablePointField(batch.operation, hit.instanceId)) } : null;
     },
     pointPosition(operationId, index) {
-      const point = pointBatches.get(operationId)?.points[index];
-      return point ? new THREE.Vector3(...point.position) : null;
+      const position = pointBatches.get(operationId)?.pointPositions[index];
+      return position ? new THREE.Vector3(...position) : null;
     },
     setActivePointPosition(operationId, position) { activeMarkers.get(operationId)?.position.set(...position); },
     nearbyAnchor(position, sceneObjects, maxDistance = 0.08) {
       const origin = new THREE.Vector3(...position);
-      const targets = [...sceneObjects, ...workpieces.values()];
+      const targets = [...sceneObjects.filter(object => !object.userData.markerZone), ...[...workpieces.values()].filter(group => group.visible)];
       const directions = [
         new THREE.Vector3(1, 0, 0), new THREE.Vector3(-1, 0, 0),
         new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, -1, 0),
@@ -222,7 +231,7 @@ export function createProcessViewport(scene) {
       let nearest = null;
       for (const direction of directions) {
         const ray = new THREE.Raycaster(origin, direction, 0.00001, maxDistance);
-        const hit = ray.intersectObjects(targets, true).find(item => item.object.isMesh && item.face);
+        const hit = ray.intersectObjects(targets, true).find(item => item.object.isMesh && !item.object.userData.markerZone && item.face);
         if (hit && (!nearest || hit.distance < nearest.distance)) nearest = hit;
       }
       snapMarker.visible = Boolean(nearest);
@@ -230,8 +239,8 @@ export function createProcessViewport(scene) {
       return nearest?.point.toArray() || null;
     },
     hoverAnchor(raycaster, sceneObjects, excludedWorkpieceId, mode) {
-      const targets = [...sceneObjects, ...[...workpieces].filter(([id]) => id !== excludedWorkpieceId).map(([, object]) => object)];
-      const intersection = raycaster.intersectObjects(targets, true).find(hit => hit.object.isMesh && hit.face);
+      const targets = [...sceneObjects.filter(object => !object.userData.markerZone), ...[...workpieces].filter(([id, object]) => id !== excludedWorkpieceId && object.visible).map(([, object]) => object)];
+      const intersection = raycaster.intersectObjects(targets, true).find(hit => hit.object.isMesh && !hit.object.userData.markerZone && hit.face);
       if (!intersection) { snapMarker.visible = false; return null; }
       const positions = intersection.object.geometry.getAttribute('position');
       const vertices = [intersection.face.a, intersection.face.b, intersection.face.c].map(index => new THREE.Vector3().fromBufferAttribute(positions, index).applyMatrix4(intersection.object.matrixWorld));
@@ -245,7 +254,7 @@ export function createProcessViewport(scene) {
     clearAnchor() { snapMarker.visible = false; },
     pick(raycaster) {
       raycaster.params.Line.threshold = 0.005;
-      const hits = raycaster.intersectObjects([...workpieces.values()], true);
+      const hits = raycaster.intersectObjects([...workpieces.values()].filter(group => group.visible), true);
       let node = hits[0]?.object;
       while (node && !node.userData.workpieceId) node = node.parent;
       return node?.userData.workpieceId || null;
@@ -267,9 +276,9 @@ export function createProcessViewport(scene) {
       const group = workpieces.get(id);
       if (!group) return null;
       const raycaster = new THREE.Raycaster(new THREE.Vector3(group.position.x, group.position.y, 1000), new THREE.Vector3(0, 0, -1), 0, 2000);
-      const targets = [...sceneObjects, ...[...workpieces].filter(([workpieceId]) => workpieceId !== id).map(([, object]) => object)];
+      const targets = [...sceneObjects.filter(object => !object.userData.markerZone), ...[...workpieces].filter(([workpieceId]) => workpieceId !== id).map(([, object]) => object)];
       const hit = raycaster.intersectObjects(targets, true).find(intersection => {
-        if (!intersection.face) return false;
+        if (!intersection.face || intersection.object.userData.markerZone) return false;
         const normal = intersection.face.normal.clone().transformDirection(intersection.object.matrixWorld);
         return normal.z > 0.7;
       });

@@ -1,9 +1,23 @@
 import DxfParser from 'dxf-parser';
 import * as THREE from 'three';
+import { currentWorkpieceZone, markerCapacities, zoneOccupancy } from '../markerZone.js';
 
 export const defaultCollisionSettings = { inflationMm: 100, sceneInflationMm: 100, toolInflationMm: 100, warningDistanceMm: 100, showCollision: true, showDistance: true };
-export const emptyProcess = () => ({ tasks: [], workpieces: [], operations: [], plans: [], planner: { algorithm: 'RRTConnect', stepRad: 0.12 }, collision: { ...defaultCollisionSettings }, station: { state: 'idle', active: [], completed: [], elapsed: {} } });
-export const processTrajectoryVersion = 15;
+export const defaultProcessSettings = {
+  handling: { safeDistanceMm: 0, safeHeightMm: 100, planningWeight: 1, tcpToleranceDeg: 10, flangeTiltLimitDeg: 20, pointSpeedMmS: 200, travelSpeedMmS: 400 },
+  cutting: { safeHeightMm: 100, tcpToleranceDeg: 20, flangeTiltLimitDeg: 70, pointSpeedMmS: 30, travelSpeedMmS: 150 },
+};
+export const emptyProcess = () => ({ tasks: [], workpieces: [], operations: [], plans: [], planner: { algorithm: 'RRTConnect', stepRad: 0.12 }, settings: structuredClone(defaultProcessSettings), collision: { ...defaultCollisionSettings }, station: { state: 'idle', active: [], completed: [], elapsed: {} } });
+export const processTrajectoryVersion = 19;
+
+export function processSettings(process, type) {
+  return { ...defaultProcessSettings[type], ...process?.settings?.[type] };
+}
+
+export function updateProcessSettings(process, type, patch) {
+  const settings = { ...process.settings, [type]: { ...processSettings(process, type), ...patch } };
+  return applyProcessUpdate(process, { settings, operations: process.operations.map(operation => operation.type === type ? { ...operation, ...patch } : operation) });
+}
 
 export function collisionSettings(process) {
   const setting = process?.collision || {};
@@ -24,8 +38,27 @@ export function cameraSettings(operation) {
   return { mount: setting.mount === 'tohand' ? 'tohand' : 'inhand', imagingType: setting.imagingType === 'line-laser' ? 'line-laser' : 'structured-light', distanceMm: positive(setting.distanceMm, 500), rangeMm: positive(setting.rangeMm, 800), fovDeg: THREE.MathUtils.clamp(positive(setting.fovDeg, 45), 1, 120), lineWidthDeg: THREE.MathUtils.clamp(positive(setting.lineWidthDeg, 60), 1, 150), densityPercent: THREE.MathUtils.clamp(positive(setting.densityPercent, defaultCameraSettings.densityPercent), 300, 1200), photoMs: positive(setting.photoMs, 500), computeMs: positive(setting.computeMs, 1000), roi: [Math.min(roi[0], roi[2]), Math.min(roi[1], roi[3]), Math.max(roi[0], roi[2]), Math.max(roi[1], roi[3])] };
 }
 
-export const defaultCuttingPoseLimits = { tcpToleranceDeg: 20, flangeTiltLimitDeg: 70 };
-export const defaultHandlingFlangeTiltDeg = 20;
+export const defaultCuttingPoseLimits = { tcpToleranceDeg: defaultProcessSettings.cutting.tcpToleranceDeg, flangeTiltLimitDeg: defaultProcessSettings.cutting.flangeTiltLimitDeg };
+export const defaultHandlingFlangeTiltDeg = defaultProcessSettings.handling.flangeTiltLimitDeg;
+export const transitPointKinds = new Set(['approach', 'approach-pick', 'lift', 'transfer', 'retreat', 'retract', 'wait']);
+export const isTransitPoint = point => transitPointKinds.has(point.kind);
+
+export function transitWaypointTargets(position) {
+  return [[0, 0, 0], [0, 0, 0.04], [0, 0, 0.08], [0.04, 0, 0.04], [-0.04, 0, 0.04], [0, 0.04, 0.04], [0, -0.04, 0.04]].map(offset => position.map((value, axis) => value + offset[axis]));
+}
+
+export function operationSpeed(operation, point) {
+  const processSpeed = Math.max(0.1, Number(operation.pointSpeedMmS) || (operation.type === 'cutting' ? 30 : 200));
+  const travelSpeed = Math.max(0.1, Number(operation.travelSpeedMmS) || processSpeed);
+  return Number(operation.pointSpeeds?.[point.sourceIndex] ?? (isTransitPoint(point) ? travelSpeed : processSpeed));
+}
+
+export function setOperationGroupSpeed(operation, group, speed, points) {
+  const field = group === 'travel' ? 'travelSpeedMmS' : 'pointSpeedMmS';
+  const pointSpeeds = { ...operation.pointSpeeds };
+  for (const point of points) if (isTransitPoint(point) === (group === 'travel')) delete pointSpeeds[point.sourceIndex];
+  return { [field]: Math.max(0.1, Number(speed) || 0.1), pointSpeeds };
+}
 
 export function flangeTargetZSign(operation, instances) {
   const robot = instances.find(instance => instance.id === operation.robotId);
@@ -40,6 +73,11 @@ export function flangeAxisSign(operation, instances) {
 export function handlingFlangeTiltLimit(operation) {
   const configured = Number(operation.flangeTiltLimitDeg);
   return THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number.isFinite(configured) && operation.flangeTiltLimitDeg !== '' && operation.flangeTiltLimitDeg != null ? configured : defaultHandlingFlangeTiltDeg, 0, 180));
+}
+
+export function handlingTcpTiltLimit(operation) {
+  const configured = Number(operation.tcpToleranceDeg);
+  return THREE.MathUtils.degToRad(THREE.MathUtils.clamp(Number.isFinite(configured) && operation.tcpToleranceDeg !== '' && operation.tcpToleranceDeg != null ? configured : defaultProcessSettings.handling.tcpToleranceDeg, 0, 180));
 }
 
 export function cuttingPoseLimits(operation) {
@@ -57,12 +95,91 @@ export function processTasks(process) {
 
 export function selectedOperations(process) {
   const tasks = processTasks(process).filter(task => task.enabled !== false);
-  return process.operations.filter(operation => tasks.some(task => operation.taskId ? task.id === operation.taskId : task.id === 'legacy' || task.workpieceIds?.includes(operation.workpieceId)));
+  return process.operations.filter(operation => tasks.some(task => operation.taskId ? task.id === operation.taskId : task.id === 'legacy' || task.workpieceIds?.includes(operation.workpieceId)) && (!operation.workflowNodeId || workflowActiveNodes(process, operation.workpieceId).has(operation.workflowNodeId)));
+}
+
+export function workflowActiveNodes(process, workpieceId) {
+  const workflow = process.workflowsByWorkpiece?.[workpieceId] || process.workflow;
+  if (!workflow?.nodes?.length) return new Set();
+  const byId = new Map(workflow.nodes.map(node => [node.id, node]));
+  const active = new Set(workflow.nodes.filter(node => !workflow.edges.some(edge => edge.target === node.id)).map(node => node.id));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const edge of workflow.edges) {
+      if (!active.has(edge.source)) continue;
+      const node = byId.get(edge.source);
+      if (node?.data?.type === 'decision') {
+        const camera = process.operations.find(operation => operation.workpieceId === workpieceId && operation.workflowNodeId === node.data.sourceId);
+        const result = process.trajectories?.[camera?.id]?.cameraResult;
+        if (!result) continue;
+        const field = node.data.parameters?.field || 'pointCount';
+        const actual = Number(result[field] || 0);
+        const expected = Number(node.data.parameters?.value || 0);
+        const matched = node.data.parameters?.operator === '<' ? actual < expected : node.data.parameters?.operator === '=' ? actual === expected : actual > expected;
+        if (edge.branch && edge.branch !== (matched ? 'yes' : 'no')) continue;
+      }
+      if (!active.has(edge.target)) {
+        active.add(edge.target);
+        changed = true;
+      }
+    }
+  }
+  return active;
+}
+
+export function visibleWorkpiece(process, workpieceId) {
+  const workpiece = process.workpieces?.find(item => item.id === workpieceId);
+  if (!workpiece || workpiece.visible === false) return false;
+  return !processTasks(process).some(task => task.workpieceIds?.includes(workpieceId) && task.visible === false);
+}
+
+export function visibleOperation(process, operation) {
+  const task = processTasks(process).find(item => operation.taskId ? item.id === operation.taskId : item.id === 'legacy' || item.workpieceIds?.includes(operation.workpieceId));
+  return task?.visible !== false && (!operation.workpieceId || visibleWorkpiece(process, operation.workpieceId));
 }
 
 export function operationZone(operation) {
+  if (operation.interferenceZoneId) return `干涉区:${operation.interferenceZoneId}`;
   const zone = operation.zone?.trim();
   return zone && zone !== 'shared' ? zone : operation.type === 'handling' ? '搬运区' : operation.type === 'cutting' ? '切割区' : operation.type === 'camera' ? '拍照区' : '共享区';
+}
+
+export function operationInterferenceZones(operation, process) {
+  const ids = process.trajectories?.[operation.id]?.interferenceZoneIds || [];
+  return new Set([...(operation.interferenceZoneId ? [operation.interferenceZoneId] : []), ...ids]);
+}
+
+export function nextHandlingPickup(process, workpieceId) {
+  const workpiece = process.workpieces.find(item => item.id === workpieceId);
+  if (!workpiece) return null;
+  const lastHandling = process.operations.filter(item => item.type === 'handling' && item.workpieceId === workpieceId && item.pickup && item.place).at(-1);
+  if (!lastHandling || process.station?.completed?.includes(lastHandling.id)) return [...workpiece.position];
+  return workpiece.position.map((value, axis) => value + lastHandling.place[axis] - lastHandling.pickup[axis]);
+}
+
+export function orderOperationsByDependency(operations) {
+  const pending = [...operations];
+  const ordered = [];
+  while (pending.length) {
+    const nextIndex = pending.findIndex(operation => (operation.dependsOnIds?.length ? operation.dependsOnIds : operation.dependsOn ? [operation.dependsOn] : []).every(id => !pending.some(item => item.id === id)));
+    if (nextIndex < 0) throw new Error('前步工序不能形成循环依赖');
+    ordered.push(...pending.splice(nextIndex, 1));
+  }
+  return ordered;
+}
+
+export function canUseOperationAsPredecessor(operations, operationId, predecessorId) {
+  if (!predecessorId || predecessorId === operationId) return false;
+  const byId = new Map(operations.map(operation => [operation.id, operation]));
+  const visited = new Set();
+  let current = byId.get(predecessorId);
+  while (current && !visited.has(current.id)) {
+    if (current.id === operationId) return false;
+    visited.add(current.id);
+    current = byId.get(current.dependsOn);
+  }
+  return true;
 }
 
 export function hasStaleActiveTrajectories(process, version = processTrajectoryVersion) {
@@ -104,7 +221,7 @@ export function removeProcessItem(process, selection) {
     ...process,
     tasks: nextTasks,
     workpieces: process.workpieces.filter(item => !removedParts.has(item.id)),
-    operations: process.operations.filter(item => !removedOperations.has(item.id)).map(item => removedOperations.has(item.dependsOn) ? { ...item, dependsOn: '' } : item),
+    operations: process.operations.filter(item => !removedOperations.has(item.id)).map(item => ({ ...item, dependsOn: removedOperations.has(item.dependsOn) ? '' : item.dependsOn, ...(item.dependsOnIds ? { dependsOnIds: item.dependsOnIds.filter(id => !removedOperations.has(id)) } : {}) })),
     trajectories: {},
     station: resetStation(),
   };
@@ -273,6 +390,20 @@ export const processStrategies = {
       ];
     },
   },
+  waiting: {
+    label: '等待点',
+    generate(operation) {
+      const base = operation.waitingPosition || operation.pickup || [0, 0, 0];
+      const offset = (operation.tcpOffsetMm || [0, 0, 800]).map(value => finite(value) / 1000);
+      return [{ kind: 'wait', position: operation.waitTargetPosition || base.map((value, axis) => value + offset[axis]) }];
+    },
+  },
+  home: {
+    label: '回 HOME',
+    generate(operation) {
+      return [{ kind: 'home', position: operation.homePosition || operation.pickup || [0, 0, 0] }];
+    },
+  },
 };
 
 export function editablePointField(operation, index) {
@@ -280,13 +411,26 @@ export function editablePointField(operation, index) {
   return index === 1 ? 'pickup' : index === 4 ? 'place' : null;
 }
 
+export function workpieceForOperation(operation, process) {
+  const sourceWorkpiece = process.workpieces.find(item => item.id === operation.workpieceId);
+  if (!sourceWorkpiece || operation.type === 'handling') return sourceWorkpiece;
+  const ordered = process.operations ? orderOperationsByDependency(selectedOperations(process)) : [];
+  const operationIndex = ordered.findIndex(item => item.id === operation.id);
+  const preceding = operationIndex < 0 ? [] : ordered.slice(0, operationIndex);
+  const position = preceding.filter(item => item.type === 'handling' && item.workpieceId === operation.workpieceId && !process.station?.completed?.includes(item.id) && item.pickup && item.place).reduce((current, item) => current.map((value, axis) => value + item.place[axis] - item.pickup[axis]), [...sourceWorkpiece.position]);
+  return { ...sourceWorkpiece, position };
+}
+
 export function allOperationPoints(operation, process) {
   const strategy = processStrategies[operation.type];
   if (!strategy) throw new Error(`未知工艺：${operation.type}`);
-  return strategy.generate(operation, process.workpieces.find(item => item.id === operation.workpieceId)).map((point, index) => ({
+  const workpiece = workpieceForOperation(operation, process);
+  const planned = process.trajectories?.[operation.id];
+  const resolved = operation.type === 'waiting' && planned?.waitingPosition ? { ...operation, waitingPosition: planned.waitingPosition } : operation.type === 'home' && planned?.homePosition ? { ...operation, homePosition: planned.homePosition } : operation;
+  return strategy.generate(resolved, workpiece).map((point, index) => ({
     ...point,
     sourceIndex: index,
-    speedMmS: Number(operation.pointSpeeds?.[index] ?? operation.pointSpeedMmS ?? (operation.type === 'cutting' ? 30 : 200)),
+    speedMmS: operationSpeed(operation, { ...point, sourceIndex: index }),
   }));
 }
 
@@ -391,16 +535,20 @@ function jointMoveSeconds(start, goal, axes) {
 
 export function operationSegmentWeights(operation, process, trajectory) {
   const points = operationPoints(operation, process);
-  return points.map((point, index) => {
+  return [...points, ...(trajectory?.home ? [{ kind: 'retreat', speedMmS: operationSpeed(operation, { kind: 'retreat', sourceIndex: -1 }) }] : [])].map((point, index) => {
     const samples = trajectory?.segments?.[index];
     if (!samples?.length) return null;
-    const previousPoint = points[index - 1]?.position;
-    const distanceMm = Math.hypot(...point.position.map((value, axis) => (value - previousPoint[axis]) * 1000));
-    const cartesianSeconds = distanceMm / Math.max(0.1, point.speedMmS) / samples.length;
-    let previous = trajectory.points[index - 1];
-    return samples.map(sample => {
+    let previousPoint = index ? trajectory.tcpPositions?.[index - 1] || points[index - 1].position : null;
+    const finalPoint = index < points.length ? trajectory.tcpPositions?.[index] || point.position : null;
+    const fallbackDistanceMm = index === 0 ? trajectory.initialDistanceMm || 0 : index === points.length ? trajectory.homeDistanceMm || 0 : Math.hypot(...finalPoint.map((value, axis) => (value - previousPoint[axis]) * 1000));
+    let previous = index ? trajectory.points[index - 1] : trajectory.start;
+    return samples.map((sample, sampleIndex) => {
+      const targetPoint = trajectory.segmentTcpPositions?.[index]?.[sampleIndex];
+      const distanceMm = targetPoint && previousPoint ? Math.hypot(...targetPoint.map((value, axis) => (value - previousPoint[axis]) * 1000)) : fallbackDistanceMm / samples.length;
+      const cartesianSeconds = distanceMm / Math.max(0.1, point.speedMmS);
       const seconds = Math.max(0.001, cartesianSeconds, jointMoveSeconds(previous, sample, trajectory.axes));
       previous = sample;
+      if (targetPoint) previousPoint = targetPoint;
       return seconds;
     });
   });
@@ -410,10 +558,11 @@ export function operationPointSteps(operation, process, trajectory) {
   if (trajectory?.steps?.length) return trajectory.steps;
   const points = operationPoints(operation, process);
   const steps = points.map((point, index) => {
-    const previous = index === 0 ? null : points[index - 1].position;
-    const distanceMm = previous ? Math.hypot(...point.position.map((value, axis) => (value - previous[axis]) * 1000)) : trajectory?.initialDistanceMm || 0;
+    const previous = index === 0 ? null : trajectory?.tcpPositions?.[index - 1] || points[index - 1].position;
+    const target = trajectory?.tcpPositions?.[index] || point.position;
+    const distanceMm = previous ? Math.hypot(...target.map((value, axis) => (value - previous[axis]) * 1000)) : trajectory?.initialDistanceMm || 0;
     const segment = trajectory?.segments?.[index];
-    const jointTime = segment?.length ? segment.reduce((total, sample, sampleIndex) => total + jointMoveSeconds(sampleIndex ? segment[sampleIndex - 1] : trajectory.points[index - 1], sample, trajectory.axes), 0) : jointMoveSeconds(index === 0 ? trajectory?.start : trajectory?.points?.[index - 1], trajectory?.points?.[index], trajectory?.axes);
+    const jointTime = segment?.length ? segment.reduce((total, sample, sampleIndex) => total + jointMoveSeconds(sampleIndex ? segment[sampleIndex - 1] : index === 0 ? trajectory.start : trajectory.points[index - 1], sample, trajectory.axes), 0) : jointMoveSeconds(index === 0 ? trajectory?.start : trajectory?.points?.[index - 1], trajectory?.points?.[index], trajectory?.axes);
     const seconds = trajectory?.segmentWeights?.[index]?.reduce((total, weight) => total + weight, 0) ?? Math.max(distanceMm / Math.max(0.1, point.speedMmS), jointTime);
     return isFixedCamera(operation) ? 0 : Math.max(1, Math.ceil(seconds / 0.5));
   });
@@ -421,7 +570,7 @@ export function operationPointSteps(operation, process, trajectory) {
     const settings = cameraSettings(operation);
     steps.push(Math.max(1, Math.ceil(settings.photoMs / 500)), Math.max(1, Math.ceil(settings.computeMs / 500)));
   }
-  if (trajectory?.home) steps.push(Math.max(1, Math.ceil(Math.max((trajectory.homeDistanceMm || 0) / Math.max(0.1, operation.pointSpeedMmS || 200), jointMoveSeconds(trajectory.points.at(-1), trajectory.home, trajectory.axes)) / 0.5)));
+  if (trajectory?.home) steps.push(Math.max(1, Math.ceil((trajectory?.segmentWeights?.[points.length]?.reduce((total, weight) => total + weight, 0) ?? Math.max((trajectory.homeDistanceMm || 0) / operationSpeed(operation, { kind: 'retreat', sourceIndex: -1 }), jointMoveSeconds(trajectory.points.at(-1), trajectory.home, trajectory.axes))) / 0.5)));
   return steps;
 }
 
@@ -442,9 +591,10 @@ export function handlingWorkpiecePosition(operation, process, trajectory, elapse
   const workpiece = process.workpieces.find(item => item.id === operation.workpieceId);
   const points = operationPoints(operation, process);
   if (!workpiece || !operation.pickup || !operation.place) return null;
-  const previous = points[stage.index - 1].position;
-  const goal = points[stage.index].position;
-  return workpiece.position.map((value, axis) => value + previous[axis] + (goal[axis] - previous[axis]) * stage.fraction - operation.pickup[axis]);
+  const previous = trajectory?.tcpPositions?.[stage.index - 1] || points[stage.index - 1].position;
+  const goal = trajectory?.tcpPositions?.[stage.index] || points[stage.index].position;
+  const pickup = trajectory?.tcpPositions?.[1] || operation.pickup;
+  return workpiece.position.map((value, axis) => value + previous[axis] + (goal[axis] - previous[axis]) * stage.fraction - pickup[axis]);
 }
 
 export function operationPointIndex(operation, process, elapsedTicks, trajectory) {
@@ -511,7 +661,9 @@ export function handlingWorkpiecePositionAtTime(operation, process, trajectory, 
   if (elapsedTicks >= placeTicks) {
     if ((process.station?.elapsed?.[operation.id] || 0) >= placeTicks) return null;
     const workpiece = process.workpieces.find(item => item.id === operation.workpieceId);
-    return workpiece && operation.pickup && operation.place ? workpiece.position.map((value, axis) => value + operation.place[axis] - operation.pickup[axis]) : null;
+    const pickup = trajectory?.tcpPositions?.[1] || operation.pickup;
+    const place = trajectory?.tcpPositions?.[4] || operation.place;
+    return workpiece && pickup && place ? workpiece.position.map((value, axis) => value + place[axis] - pickup[axis]) : null;
   }
   let remaining = Math.max(0, elapsedTicks);
   for (let index = 0; index < Math.min(5, steps.length); index++) {
@@ -520,10 +672,11 @@ export function handlingWorkpiecePositionAtTime(operation, process, trajectory, 
       const workpiece = process.workpieces.find(item => item.id === operation.workpieceId);
       if (!workpiece || !operation.pickup || !operation.place) return null;
       const points = operationPoints(operation, process);
-      const previous = points[index - 1].position;
-      const goal = points[index].position;
+      const previous = trajectory?.tcpPositions?.[index - 1] || points[index - 1].position;
+      const goal = trajectory?.tcpPositions?.[index] || points[index].position;
+      const pickup = trajectory?.tcpPositions?.[1] || operation.pickup;
       const fraction = remaining / steps[index];
-      return workpiece.position.map((value, axis) => value + previous[axis] + (goal[axis] - previous[axis]) * fraction - operation.pickup[axis]);
+      return workpiece.position.map((value, axis) => value + previous[axis] + (goal[axis] - previous[axis]) * fraction - pickup[axis]);
     }
     remaining -= steps[index];
   }
@@ -542,11 +695,32 @@ export function stationSignals(process, operation) {
     lock: zones.length > 0,
     blocked: Boolean(operation && !active.some(item => item.id === operation.id) && (zones.includes(operationZone(operation)) || active.some(item => item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId) || item.workpieceId && item.workpieceId === operation.workpieceId || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName))))),
     zones,
+    queue: (process.station?.waiting || []).map(id => process.operations.find(item => item.id === id)).filter(Boolean),
   };
 }
 
 export function resetStation() {
-  return { state: 'idle', active: [], completed: [], elapsed: {} };
+  return { state: 'idle', active: [], completed: [], skipped: [], waiting: [], waitingReasons: {}, elapsed: {} };
+}
+
+export function resetProcessWorkpieces(process, savedProcess, startPositions = new Map()) {
+  const positions = new Map(startPositions);
+  for (const part of savedProcess?.workpieces || []) positions.set(part.id, part.position);
+  return { ...process, workpieces: process.workpieces.map(part => positions.has(part.id) ? { ...part, position: [...positions.get(part.id)] } : part), trajectories: {}, station: resetStation() };
+}
+
+export function resetSelectedProcessTasks(process, savedProcess, startPositions = new Map()) {
+  const selectedTasks = processTasks(process).filter(task => task.enabled !== false);
+  const selectedParts = new Set(selectedTasks.flatMap(task => task.workpieceIds || []));
+  const selectedIds = new Set(selectedOperations(process).map(operation => operation.id));
+  const restored = resetProcessWorkpieces(process, savedProcess, startPositions);
+  const positions = new Map(restored.workpieces.map(part => [part.id, part.position]));
+  return {
+    ...process,
+    workpieces: process.workpieces.map(part => selectedParts.has(part.id) && positions.has(part.id) ? { ...part, position: [...positions.get(part.id)] } : part),
+    trajectories: Object.fromEntries(Object.entries(process.trajectories || {}).filter(([id]) => !selectedIds.has(id))),
+    station: { ...resetStation(), completed: (process.station?.completed || []).filter(id => !selectedIds.has(id)) },
+  };
 }
 
 export function elapsedTickAdvance(previous, current) {
@@ -571,24 +745,63 @@ export function applyProcessUpdate(current, patch) {
   };
 }
 
-export function scheduleStation(process) {
+export function scheduleStation(process, scene = null) {
+  const zoneCapacities = scene ? markerCapacities(scene) : process.zoneCapacities || {};
   const station = process.station || resetStation();
   const operations = selectedOperations(process);
+  const selectedIds = new Set(operations.map(operation => operation.id));
   if (!operations.length) return { ...process, station: resetStation() };
   const completed = new Set(station.completed || []);
+  const skipped = new Set();
+  for (const operation of process.operations) if (operation.workflowNodeId && !selectedIds.has(operation.id)) skipped.add(operation.id);
   const active = [...(station.active || [])];
   const elapsed = { ...station.elapsed };
+  const waiting = [];
+  const waitingReasons = {};
   for (const operation of operations) {
     if (completed.has(operation.id) || active.includes(operation.id)) continue;
-    if (operation.dependsOn && process.operations.some(item => item.id === operation.dependsOn) && !completed.has(operation.dependsOn)) continue;
+    const task = processTasks(process).find(item => item.workpieceIds?.includes(operation.workpieceId));
+    const workflow = process.workflowsByWorkpiece?.[operation.workpieceId] || process.workflow;
+    if (workflow?.loopWorkpieces === true && task) {
+      const index = task.workpieceIds.indexOf(operation.workpieceId);
+      const priorParts = new Set(task.workpieceIds.slice(0, index));
+      if (operations.some(item => priorParts.has(item.workpieceId) && !completed.has(item.id))) {
+        waiting.push(operation.id);
+        waitingReasons[operation.id] = '等待上一工件完成';
+        continue;
+      }
+    }
+    const dependencies = operation.dependsOnIds?.length ? operation.dependsOnIds : operation.dependsOn ? [operation.dependsOn] : [];
+    if (dependencies.some(id => selectedIds.has(id) && !completed.has(id))) continue;
+    if (operation.workflowNodeId && workflow?.edges?.some(edge => edge.target === operation.workflowNodeId && workflow.nodes?.some(node => node.id === edge.source && node.data?.type === 'decision'))) {
+      const decisionIds = new Set(workflow.edges.filter(edge => edge.target === operation.workflowNodeId).map(edge => edge.source));
+      const cameras = workflow.nodes.filter(node => decisionIds.has(node.id)).map(node => process.operations.find(item => item.workpieceId === operation.workpieceId && item.workflowNodeId === node.data.sourceId));
+      if (cameras.some(camera => camera && !completed.has(camera.id))) continue;
+    }
     const running = operations.filter(item => active.includes(item.id));
+    const destination = operation.type === 'handling' && operation.destinationZoneId ? zoneCapacities[operation.destinationZoneId] : null;
+    if (destination) {
+      const occupied = zoneOccupancy({ ...process, station: { ...station, completed: [...completed] } }, operation.destinationZoneId);
+      const reservations = running.filter(item => item.type === 'handling' && item.destinationZoneId === operation.destinationZoneId && currentWorkpieceZone({ ...process, station: { ...station, completed: [...completed] } }, item.workpieceId) !== operation.destinationZoneId).length;
+      const ownSlot = currentWorkpieceZone({ ...process, station: { ...station, completed: [...completed] } }, operation.workpieceId) === operation.destinationZoneId ? 1 : 0;
+      if (occupied + reservations - ownSlot >= destination.capacity) {
+        waiting.push(operation.id);
+        waitingReasons[operation.id] = `${destination.name} 已满（${occupied + reservations}/${destination.capacity}），等待空位`;
+        continue;
+      }
+    }
     const axes = process.trajectories?.[operation.id]?.axes || [];
-    if (running.some(item => operationZone(item) === operationZone(operation) || (item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId)) || (item.workpieceId && item.workpieceId === operation.workpieceId) || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName)))) continue;
+    const operationZones = operationInterferenceZones(operation, process);
+    if (running.some(item => [...operationZones].some(zoneId => operationInterferenceZones(item, process).has(zoneId)) || operationZone(item) === operationZone(operation) || (item.robotId && item.robotId === operation.robotId && (!item.robotSystemId || !operation.robotSystemId || item.robotSystemId === operation.robotSystemId)) || (item.workpieceId && item.workpieceId === operation.workpieceId) || axes.some(axis => process.trajectories?.[item.id]?.axes?.some(other => other.instanceId === axis.instanceId && other.jointName === axis.jointName)))) {
+      waiting.push(operation.id);
+      waitingReasons[operation.id] = '等待机器人或资源锁';
+      continue;
+    }
     active.push(operation.id);
     elapsed[operation.id] = 0;
   }
   const state = active.length ? 'running' : operations.every(operation => completed.has(operation.id)) ? 'complete' : 'blocked';
-  return { ...process, station: { state, active, completed: [...completed], elapsed } };
+  return { ...process, zoneCapacities, station: { state, active, completed: [...completed], skipped: [...skipped], waiting, waitingReasons, elapsed } };
 }
 
 export function tickStation(process) {
@@ -613,7 +826,11 @@ export function tickStation(process) {
   });
   const workpieces = placed.length ? process.workpieces.map(workpiece => {
     const operation = placed.find(item => item.workpieceId === workpiece.id);
-    return operation ? { ...workpiece, position: workpiece.position.map((value, axis) => value + (operation.place?.[axis] || 0) - (operation.pickup?.[axis] || 0)) } : workpiece;
+    if (!operation) return workpiece;
+    const trajectory = process.trajectories?.[operation.id];
+    const pickup = trajectory?.tcpPositions?.[1] || operation.pickup;
+    const place = trajectory?.tcpPositions?.[4] || operation.place;
+    return { ...workpiece, position: workpiece.position.map((value, axis) => value + (place?.[axis] || 0) - (pickup?.[axis] || 0)) };
   }) : process.workpieces;
   return scheduleStation({ ...process, workpieces, station: { ...station, active, completed, elapsed } });
 }

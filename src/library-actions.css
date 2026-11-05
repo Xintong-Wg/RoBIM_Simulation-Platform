@@ -1,2 +1,15 @@
 .asset-card-wrap{display:flex;align-items:center;position:relative}.asset-card-wrap .asset-card{flex:1;min-width:0;padding-right:27px}.asset-card-delete{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:26px;height:26px;border:0;background:#f8fafb;color:#9caeb7;display:grid;place-items:center;border-radius:4px;opacity:0}.asset-card-wrap:hover .asset-card-delete,.asset-card-wrap:focus-within .asset-card-delete{opacity:1}.asset-card-delete:hover{background:#fff0ed;color:#c65347}@media(max-width:820px){.asset-card-delete{opacity:1}}
+
+.asset-group-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; padding: 10px 12px 0; background: var(--bmj-page); }
+.asset-group-tabs button { display: flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; height: 31px; padding: 0 5px; border: 1px solid var(--bmj-border); border-radius: 7px; background: #fff; color: var(--bmj-muted); font-size: 11px; white-space: nowrap; }
+.asset-group-tabs button:hover { border-color: #fdba74; color: var(--bmj-brand-text); }
+.asset-group-tabs button.active { border-color: #fdba74; background: var(--bmj-brand-subtle); color: var(--bmj-brand-text); font-weight: 600; }
+.asset-group-tabs span { color: var(--bmj-disabled); font: 10px 'IBM Plex Mono', monospace; }
+.asset-menu-backdrop { position: fixed; inset: 0; z-index: 20; }
+.asset-context-menu, .asset-context-submenu { position: fixed; width: 148px; padding: 5px; border: 1px solid var(--bmj-border-strong); border-radius: 8px; background: #fff; box-shadow: 0 12px 32px #0f172a30; }
+.asset-context-menu { z-index: 21; }
+.asset-context-submenu { position: absolute; left: calc(100% - 2px); top: -5px; }
+.asset-context-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 32px; padding: 6px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--bmj-secondary); text-align: left; font-size: 12px; }
+.asset-context-menu button:hover, .asset-context-menu button:focus-visible { background: var(--bmj-brand-subtle); color: var(--bmj-brand-text); }
+.asset-context-menu svg { flex: none; color: var(--bmj-brand); }
 .scene-card-edit{flex:none;border:0;background:transparent;color:#9caeb7;padding:8px}.scene-card-edit:hover{color:var(--bmj-brand-text);background:var(--bmj-brand-subtle)}.scene-card-description{color:var(--bmj-secondary)!important}.project-heading-edit{flex:none;width:28px;height:28px;display:grid;place-items:center;border:0;border-radius:6px;background:transparent;color:#a1a1aa}.project-heading-edit:hover{background:#ffffff24;color:#fff}.project-edit-modal textarea{width:100%;min-height:90px;resize:vertical;padding:9px;border:1px solid var(--bmj-border);border-radius:8px;background:#fff;color:var(--bmj-secondary);font:12px 'Noto Sans SC',sans-serif;line-height:1.5;outline-color:#fdba74}

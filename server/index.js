@@ -5,9 +5,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import JSZip from 'jszip';
-import { ensureRobotBaseSnap, exportScene, readJoints, readLinks, readUrdfSystems, replaceStepReferences, safeName } from './urdf.js';
+import { ensureRobotBaseSnap, exportScene, normalizeUrdfSource, readJoints, readLinks, readUrdfSystems, replaceStepReferences, safeName } from './urdf.js';
 import { RAIL_ASSET_ID, railJoints, railSnapPoints } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, GANTRY_MESHES, gantryJoints, gantrySnapPoints } from '../parametricGantry.js';
+import { MARKER_ASSET_ID, markerAsset } from '../markerZone.js';
+import { assetGroups, defaultAssetGroup } from '../assetGroups.js';
 
 const app = express();
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,9 +23,16 @@ const snapPickTolerancePx = Math.max(4, Math.min(64, Number(process.env.SNAP_PIC
 for (const directory of [assetsRoot, scenesRoot, exportsRoot, uploadsRoot]) fs.mkdirSync(directory, { recursive: true });
 
 const catalogPath = path.join(resourceRoot, 'assets.json');
+const assetGroupsPath = path.join(resourceRoot, 'asset-groups.json');
 const deletedAssetsPath = path.join(resourceRoot, 'deleted-assets.json');
-const readCatalog = () => fs.existsSync(catalogPath) ? JSON.parse(fs.readFileSync(catalogPath, 'utf8')) : [];
-const saveCatalog = assets => fs.writeFileSync(catalogPath, JSON.stringify(assets, null, 2));
+const readAssetGroups = () => fs.existsSync(assetGroupsPath) ? JSON.parse(fs.readFileSync(assetGroupsPath, 'utf8')) : {};
+const saveAssetGroups = groups => fs.writeFileSync(assetGroupsPath, JSON.stringify(groups, null, 2));
+const readCatalog = () => {
+  const groups = readAssetGroups();
+  return [markerAsset, ...(fs.existsSync(catalogPath) ? JSON.parse(fs.readFileSync(catalogPath, 'utf8')).filter(asset => asset.id !== MARKER_ASSET_ID) : [])]
+    .map(asset => ({ ...asset, group: assetGroups.some(item => item.id === groups[asset.id]) ? groups[asset.id] : defaultAssetGroup(asset) }));
+};
+const saveCatalog = assets => fs.writeFileSync(catalogPath, JSON.stringify(assets.filter(asset => asset.id !== MARKER_ASSET_ID).map(({ group, ...asset }) => asset), null, 2));
 const readDeletedAssets = () => fs.existsSync(deletedAssetsPath) ? JSON.parse(fs.readFileSync(deletedAssetsPath, 'utf8')) : [];
 const isDeletedAsset = id => readDeletedAssets().includes(id);
 const scenePath = id => path.join(scenesRoot, `${safeName(id)}.json`);
@@ -242,12 +251,15 @@ app.post('/api/assets', upload.array('files', 100), async (request, response, ne
       files.push(`${urdf}.source`);
       fs.writeFileSync(path.join(directory, urdf), replaceStepReferences(original, replacements));
     }
-    const urdfSource = urdf ? fs.readFileSync(path.join(directory, urdf), 'utf8') : null;
+    const originalUrdfSource = urdf ? fs.readFileSync(path.join(directory, urdf), 'utf8') : null;
+    const urdfSource = originalUrdfSource === null ? null : normalizeUrdfSource(originalUrdfSource);
+    if (urdfSource !== originalUrdfSource) fs.writeFileSync(path.join(directory, urdf), urdfSource);
     const joints = urdfSource ? readJoints(urdfSource) : [];
     const links = urdfSource ? readLinks(urdfSource) : ['body'];
     const urdfSystems = urdfSource ? readUrdfSystems(urdfSource) : null;
     const asset = { id, name: String(request.body.name || urdf || meshFiles[0]).slice(0, 100), urdf, files, unit: request.body.unit === 'm' ? 'm' : 'mm', joints, links, urdfSystems, metadata, previewSimplified };
     ensureRobotBaseSnap(asset);
+    asset.group = defaultAssetGroup(asset);
     saveCatalog([...readCatalog(), asset]);
     response.status(201).json(asset);
   } catch (error) {
@@ -288,17 +300,35 @@ app.get('/api/assets/:id/files/:name', (request, response) => {
   response.sendFile(path.join(assetsRoot, asset.id, request.params.name));
 });
 
+app.patch('/api/assets/:id/group', (request, response, next) => {
+  try {
+    const asset = readCatalog().find(item => item.id === request.params.id);
+    if (!asset) return response.sendStatus(404);
+    const group = request.body?.group;
+    if (!assetGroups.some(item => item.id === group)) return response.status(400).json({ error: '无效的资源分组' });
+    const groups = readAssetGroups();
+    if (group === defaultAssetGroup(asset)) delete groups[asset.id];
+    else groups[asset.id] = group;
+    saveAssetGroups(groups);
+    response.json({ ...asset, group });
+  } catch (error) { next(error); }
+});
+
 app.delete('/api/assets/:id', (request, response, next) => {
   try {
     const assets = readCatalog();
     const asset = assets.find(item => item.id === request.params.id);
     if (!asset) return response.sendStatus(404);
+    if (asset.id === MARKER_ASSET_ID) return response.status(400).json({ error: '内置标记组件不可删除' });
     const usedBy = readScenes().find(scene => scene.instances?.some(instance => instance.assetId === asset.id));
     if (usedBy) return response.status(409).json({ error: `资源仍被项目「${usedBy.name}」使用，请先移除相关组件或项目` });
     const directory = path.resolve(assetsRoot, asset.id);
     if (!directory.startsWith(`${assetsRoot}${path.sep}`)) throw new Error('无效的资源路径');
     if (fs.existsSync(directory)) fs.rmSync(directory, { recursive: true });
     saveCatalog(assets.filter(item => item.id !== asset.id));
+    const groups = readAssetGroups();
+    delete groups[asset.id];
+    saveAssetGroups(groups);
     const deleted = readDeletedAssets();
     if (!deleted.includes(asset.id)) fs.writeFileSync(deletedAssetsPath, JSON.stringify([...deleted, asset.id], null, 2));
     response.sendStatus(204);

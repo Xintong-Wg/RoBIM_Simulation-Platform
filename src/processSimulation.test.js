@@ -1,7 +1,56 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { advancePlaybackClock, allOperationPoints, applyProcessUpdate, availableTcpTools, collisionSettings, cuttingPoseLimits, editablePointField, elapsedTickAdvance, emptyProcess, flangeAxisSign, flangeTargetZSign, handlingFlangeTiltLimit, handlingWorkpiecePosition, handlingWorkpiecePositionAtTime, hasStaleActiveTrajectories, operationJointSample, operationJointSampleAtTime, operationPointSteps, operationPoints, operationSegmentWeights, parseDxfWorkpiece, planRrtConnect, processTasks, processTrajectoryVersion, removeProcessItem, resetStation, scheduleStation, selectedOperations, solvePositionIK, stationSignals, stitchedContours, tickStation } from './processSimulation.js';
+import { advancePlaybackClock, allOperationPoints, applyProcessUpdate, availableTcpTools, canUseOperationAsPredecessor, collisionSettings, cuttingPoseLimits, editablePointField, elapsedTickAdvance, emptyProcess, flangeAxisSign, flangeTargetZSign, handlingFlangeTiltLimit, handlingTcpTiltLimit, handlingWorkpiecePosition, handlingWorkpiecePositionAtTime, hasStaleActiveTrajectories, nextHandlingPickup, operationJointSample, operationJointSampleAtTime, operationPointSteps, operationPoints, operationSegmentWeights, orderOperationsByDependency, parseDxfWorkpiece, planRrtConnect, processSettings, processTasks, processTrajectoryVersion, removeProcessItem, resetProcessWorkpieces, resetSelectedProcessTasks, resetStation, scheduleStation, selectedOperations, setOperationGroupSpeed, solvePositionIK, stationSignals, stitchedContours, tickStation, transitWaypointTargets, updateProcessSettings, visibleOperation, visibleWorkpiece, workpieceForOperation } from './processSimulation.js';
+
+test('process settings update matching operations and invalidate old trajectories', () => {
+  const process = { ...emptyProcess(), operations: [{ id: 'carry', type: 'handling', travelSpeedMmS: 400 }, { id: 'cut', type: 'cutting', travelSpeedMmS: 150 }], trajectories: { carry: { version: processTrajectoryVersion } }, station: { state: 'running', active: ['carry'], completed: [], elapsed: {} } };
+  const updated = updateProcessSettings(process, 'handling', { safeDistanceMm: 25, safeHeightMm: 180, tcpToleranceDeg: 12, travelSpeedMmS: 500 });
+  assert.equal(processSettings(updated, 'handling').safeDistanceMm, 25);
+  assert.equal(updated.operations[0].safeHeightMm, 180);
+  assert.equal(processSettings({}, 'handling').safeHeightMm, 100);
+  assert.equal(updated.operations[0].travelSpeedMmS, 500);
+  assert.equal(updated.operations[0].tcpToleranceDeg, 12);
+  assert.equal(updated.operations[1].travelSpeedMmS, 150);
+  assert.deepEqual(updated.trajectories, {});
+  assert.equal(updated.station.state, 'idle');
+  assert.equal(processSettings({}, 'cutting').safeHeightMm, 100);
+  const cuttingUpdated = updateProcessSettings(updated, 'cutting', { safeHeightMm: 220, tcpToleranceDeg: 25 });
+  assert.equal(cuttingUpdated.operations[1].safeHeightMm, 220);
+  assert.equal(cuttingUpdated.operations[1].tcpToleranceDeg, 25);
+  assert.equal(cuttingUpdated.operations[0].safeHeightMm, 180);
+  assert.equal(cuttingUpdated.operations[0].tcpToleranceDeg, 12);
+  const saved = JSON.parse(JSON.stringify({ process: cuttingUpdated }));
+  assert.equal(processSettings(saved.process, 'handling').tcpToleranceDeg, 12);
+  assert.equal(processSettings(saved.process, 'cutting').tcpToleranceDeg, 25);
+});
+
+test('visibility does not change the checked task execution set', () => {
+  const operation = { id: 'op', taskId: 'task', workpieceId: 'part' };
+  const process = { tasks: [{ id: 'task', enabled: true, visible: false, workpieceIds: ['part'] }], workpieces: [{ id: 'part' }], operations: [operation] };
+  assert.deepEqual(selectedOperations(process), [operation]);
+  assert.equal(visibleWorkpiece(process, 'part'), false);
+  assert.equal(visibleOperation(process, operation), false);
+  process.tasks[0].visible = true;
+  process.workpieces[0].visible = false;
+  assert.equal(visibleWorkpiece(process, 'part'), false);
+  assert.equal(visibleOperation(process, operation), false);
+});
+
+test('reset restores only checked task parts and preserves other trajectories', () => {
+  const process = {
+    tasks: [{ id: 'selected', enabled: true, workpieceIds: ['a'] }, { id: 'other', enabled: false, workpieceIds: ['b'] }],
+    workpieces: [{ id: 'a', position: [1, 0, 0] }, { id: 'b', position: [2, 0, 0] }],
+    operations: [{ id: 'move-a', taskId: 'selected', workpieceId: 'a' }, { id: 'move-b', taskId: 'other', workpieceId: 'b' }],
+    trajectories: { 'move-a': { version: 1 }, 'move-b': { version: 1 } },
+    station: { state: 'complete', active: [], completed: ['move-a', 'move-b'], elapsed: {} },
+  };
+  const saved = { workpieces: [{ id: 'a', position: [0, 0, 0] }, { id: 'b', position: [0, 0, 0] }] };
+  const reset = resetSelectedProcessTasks(process, saved);
+  assert.deepEqual(reset.workpieces.map(part => part.position), [[0, 0, 0], [2, 0, 0]]);
+  assert.deepEqual(Object.keys(reset.trajectories), ['move-b']);
+  assert.deepEqual(reset.station.completed, ['move-b']);
+});
 
 test('collision settings clamp scene and tool inflation independently to 0-100 mm', () => {
   assert.equal(collisionSettings({}).sceneInflationMm, 100);
@@ -99,6 +148,13 @@ test('handling flange tilt defaults near downward and accepts a stricter setting
   assert.ok(Math.abs(handlingFlangeTiltLimit({ flangeTiltLimitDeg: 25 }) - 25 * Math.PI / 180) < 1e-12);
 });
 
+test('handling TCP and flange angle limits remain independent', () => {
+  assert.ok(Math.abs(handlingTcpTiltLimit({}) - 10 * Math.PI / 180) < 1e-12);
+  assert.ok(Math.abs(handlingTcpTiltLimit({ tcpToleranceDeg: 35 }) - 35 * Math.PI / 180) < 1e-12);
+  assert.ok(Math.abs(handlingTcpTiltLimit({ tcpToleranceDeg: 0 })) < 1e-12);
+  assert.ok(Math.abs(handlingFlangeTiltLimit({ tcpToleranceDeg: 35 }) - 20 * Math.PI / 180) < 1e-12);
+});
+
 test('flange target direction is stored per independent robot system', () => {
   const instances = [{ id: 'station', flangeAxisSigns: { first: -1, second: 1 }, flangeWorldZSigns: { first: 1, second: -1 } }];
   assert.equal(flangeAxisSign({ robotId: 'station', robotSystemId: 'first' }, instances), -1);
@@ -146,6 +202,39 @@ test('handling strategy includes pick, place and safe moves', () => {
   const points = operationPoints({ type: 'handling', pickup: [0, 0, 0], place: [1, 0, 0], safeHeightMm: 50 }, emptyProcess());
   assert.deepEqual(points.map(point => point.kind), ['approach-pick', 'pick', 'lift', 'transfer', 'place', 'retreat']);
   assert.deepEqual(points[3].position, [1, 0, 0.05]);
+});
+
+test('unloading pickup defaults to the prior handling destination', () => {
+  const workpiece = { id: 'part', position: [0.02, 0.03, 0.01] };
+  const carry = { id: 'load', type: 'handling', workpieceId: 'part', pickup: [0.1, 0.2, 0.3], place: [0.4, 0.5, 0.6] };
+  const process = { ...emptyProcess(), workpieces: [workpiece], operations: [carry, { id: 'cut', type: 'cutting', workpieceId: 'part' }] };
+  assert.ok(nextHandlingPickup(process, 'part').every((value, index) => Math.abs(value - [0.32, 0.33, 0.31][index]) < 1e-9));
+  assert.deepEqual(nextHandlingPickup({ ...process, workpieces: [{ ...workpiece, position: [0.32, 0.33, 0.31] }], station: { ...resetStation(), completed: ['load'] } }, 'part'), [0.32, 0.33, 0.31]);
+});
+
+test('cutting uses the planned placement exactly once before and after handling playback', () => {
+  const workpiece = parseDxfWorkpiece(dxf, 'task-2.dxf', 10);
+  workpiece.position = [11.6800754378176, 7.01449045670916, 0.621];
+  const loading = { id: 'load', type: 'handling', workpieceId: workpiece.id, pickup: [...workpiece.position], place: [13.8337, 10.7697887267396, 0.881] };
+  const cutting = { id: 'cut', type: 'cutting', workpieceId: workpiece.id, safeHeightMm: 100, dependsOn: loading.id };
+  const process = { ...emptyProcess(), workpieces: [workpiece], operations: [loading, cutting] };
+  const predicted = workpieceForOperation(cutting, process);
+  predicted.position.forEach((value, axis) => assert.ok(Math.abs(value - loading.place[axis]) < 1e-9));
+  const pointBefore = operationPoints(cutting, process)[0].position;
+  const reordered = { ...process, operations: [cutting, loading] };
+  assert.deepEqual(operationPoints(cutting, reordered)[0].position, pointBefore);
+  const afterPlayback = { ...process, workpieces: [{ ...workpiece, position: [...loading.place] }], station: { ...resetStation(), completed: [loading.id] } };
+  const pointAfter = operationPoints(cutting, afterPlayback)[0].position;
+  pointBefore.forEach((value, axis) => assert.ok(Math.abs(value - pointAfter[axis]) < 1e-9));
+  assert.deepEqual(workpiece.position, loading.pickup);
+});
+
+test('a handling operation created before cutting can select cutting as its predecessor', () => {
+  const operations = [{ id: 'unload', type: 'handling', dependsOn: 'cut' }, { id: 'cut', type: 'cutting' }];
+  assert.equal(canUseOperationAsPredecessor(operations, 'unload', 'cut'), true);
+  assert.equal(canUseOperationAsPredecessor(operations, 'cut', 'unload'), false);
+  assert.deepEqual(orderOperationsByDependency(operations).map(item => item.id), ['cut', 'unload']);
+  assert.throws(() => orderOperationsByDependency([{ ...operations[0], dependsOn: 'cut' }, { ...operations[1], dependsOn: 'unload' }]));
 });
 
 test('handling carries the workpiece, places it, then returns home before completion', () => {
@@ -230,6 +319,25 @@ test('legacy workpieces remain visible in a default task and points expose speed
   assert.ok(slow.reduce((sum, value) => sum + value, 0) > fast.reduce((sum, value) => sum + value, 0));
 });
 
+test('process and transit speeds remain separate with point overrides', () => {
+  const process = emptyProcess();
+  const operation = { type: 'handling', pickup: [0, 0, 0], place: [0.2, 0, 0], safeHeightMm: 50, pointSpeedMmS: 200, travelSpeedMmS: 400, pointSpeeds: { 0: 120, 1: 80 } };
+  assert.deepEqual(operationPoints(operation, process).map(point => point.speedMmS), [120, 80, 400, 400, 200, 400]);
+  const travel = { ...operation, ...setOperationGroupSpeed(operation, 'travel', 500, operationPoints(operation, process)) };
+  assert.deepEqual(operationPoints(travel, process).map(point => point.speedMmS), [500, 80, 500, 500, 200, 500]);
+  const updated = { ...travel, ...setOperationGroupSpeed(travel, 'process', 90, operationPoints(travel, process)) };
+  assert.deepEqual(operationPoints(updated, process).map(point => point.speedMmS), [500, 90, 500, 500, 90, 500]);
+  const slowerTravel = { ...updated, travelSpeedMmS: 100 };
+  assert.ok(operationPointSteps(slowerTravel, process).reduce((total, step) => total + step, 0) > operationPointSteps(updated, process).reduce((total, step) => total + step, 0));
+});
+
+test('transit candidates remain near the nominal waypoint', () => {
+  const origin = [1, 2, 3];
+  const targets = transitWaypointTargets(origin);
+  assert.deepEqual(targets[0], origin);
+  assert.ok(targets.every(target => Math.hypot(...target.map((value, axis) => value - origin[axis])) <= 0.09));
+});
+
 test('deleting a part removes its operations and clears dependent links', () => {
   const process = { ...emptyProcess(), tasks: [{ id: 'task', workpieceIds: ['a', 'b'] }], workpieces: [{ id: 'a' }, { id: 'b' }], operations: [{ id: 'cut', taskId: 'task', workpieceId: 'a' }, { id: 'move', taskId: 'task', workpieceId: 'b', dependsOn: 'cut' }], trajectories: { cut: {}, move: {} }, station: { state: 'running', active: ['cut'], completed: [], elapsed: { cut: 1 } } };
   const result = removeProcessItem(process, { type: 'part', id: 'a' });
@@ -308,6 +416,18 @@ test('station keeps handling and cutting on the same workpiece sequential', () =
   const process = scheduleStation({ ...emptyProcess(), operations });
   assert.deepEqual(process.station.active, ['carry']);
   assert.equal(stationSignals(process, operations[1]).blocked, true);
+});
+
+test('unloading waits until its configured cutting predecessor finishes', () => {
+  const workpiece = parseDxfWorkpiece(dxf, 'unload.dxf', 10);
+  const cutting = { id: 'cut', type: 'cutting', workpieceId: workpiece.id, pointSpeedMmS: 1000 };
+  const unloading = { id: 'unload', type: 'handling', workpieceId: workpiece.id, robotId: 'handler', dependsOn: cutting.id, pickup: [...workpiece.position], place: [0.3, 0, 0], safeHeightMm: 50, pointSpeedMmS: 1000 };
+  let process = scheduleStation({ ...emptyProcess(), workpieces: [workpiece], operations: [cutting, unloading] });
+  assert.deepEqual(process.station.active, ['cut']);
+  const cutDuration = operationPointSteps(cutting, process).reduce((total, steps) => total + steps, 0);
+  for (let index = 0; index < cutDuration; index++) process = tickStation(process);
+  assert.ok(process.station.completed.includes('cut'));
+  assert.deepEqual(process.station.active, ['unload']);
 });
 
 test('RRTConnect respects joint limits and validity callback', () => {
@@ -499,6 +619,16 @@ test('joint segments receive time according to their actual motion', () => {
   assert.ok(halfway > 0.4 && halfway < 0.7);
 });
 
+test('home return replays collision checked intermediate joint samples', () => {
+  const operation = { type: 'handling', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50, pointSpeedMmS: 1000 };
+  const trajectory = { axes: [{ type: 'revolute' }], start: [0], points: Array.from({ length: 6 }, () => [1]), home: [0], segments: [null, null, null, null, null, null, [[1.5], [0]]], segmentTcpPositions: [null, null, null, null, null, null, [[0.1, 0, 0.1], [0, 0, 0]]], tcpPositions: [[0, 0, 0.05], [0, 0, 0], [0, 0, 0.05], [0.1, 0, 0.05], [0.1, 0, 0], [0.1, 0, 0.05]], initialDistanceMm: 0, homeDistanceMm: 300 };
+  trajectory.segmentWeights = operationSegmentWeights(operation, emptyProcess(), trajectory);
+  trajectory.steps = operationPointSteps(operation, emptyProcess(), trajectory);
+  const start = trajectory.steps.slice(0, -1).reduce((total, step) => total + step, 0);
+  assert.ok(operationJointSampleAtTime(operation, emptyProcess(), trajectory, start + 0.1)[0] > 1);
+  assert.deepEqual(operationJointSampleAtTime(operation, emptyProcess(), trajectory, start + trajectory.steps.at(-1)), [0]);
+});
+
 test('parallel station progress advances the playback clock once per tick', () => {
   assert.equal(elapsedTickAdvance({ first: 2, second: 2 }, { first: 3, second: 3 }), 1);
   assert.equal(elapsedTickAdvance({ first: 2, second: 2 }, { first: 4, second: 4 }), 2);
@@ -529,4 +659,23 @@ test('carried part stays at place while station placement commits', () => {
   assert.ok(Math.abs(handlingWorkpiecePositionAtTime(operation, process, trajectory, 5)[0] - 0.12) < 1e-9);
   const placed = { ...process, workpieces: [{ id: 'part', position: [0.12, 0, 0] }], station: { ...process.station, elapsed: { move: 5 } } };
   assert.equal(handlingWorkpiecePositionAtTime(operation, placed, trajectory, 5), null);
+});
+
+test('carried part follows reached TCP positions and placement commits the same delta', () => {
+  const operation = { id: 'move', type: 'handling', workpieceId: 'part', pickup: [0, 0, 0], place: [0.1, 0, 0], safeHeightMm: 50 };
+  const trajectory = { points: Array.from({ length: 6 }, () => []), steps: [1, 1, 1, 1, 1, 1], tcpPositions: [[0.001, 0, 0.05], [0.001, 0, 0], [0.02, 0, 0.05], [0.105, 0, 0.05], [0.101, 0, 0], [0.101, 0, 0.05]] };
+  const process = { ...emptyProcess(), workpieces: [{ id: 'part', position: [0.02, 0, 0] }], operations: [operation], trajectories: { move: trajectory }, station: { state: 'running', active: ['move'], completed: [], elapsed: { move: 4 } } };
+  assert.ok(Math.abs(handlingWorkpiecePositionAtTime(operation, process, trajectory, 4.5)[0] - 0.122) < 1e-9);
+  const placed = tickStation(process);
+  assert.ok(Math.abs(placed.workpieces[0].position[0] - 0.12) < 1e-9);
+  assert.equal(handlingWorkpiecePositionAtTime(operation, placed, trajectory, 5), null);
+});
+
+test('reset restores last saved workpiece positions after handling', () => {
+  const process = { ...emptyProcess(), workpieces: [{ id: 'saved', position: [3, 0, 0] }, { id: 'new', position: [5, 0, 0] }], trajectories: { carry: { points: [] } }, station: { state: 'complete', active: [], completed: ['carry'], elapsed: { carry: 6 } } };
+  const saved = { workpieces: [{ id: 'saved', position: [1, 0, 0] }] };
+  const reset = resetProcessWorkpieces(process, saved, new Map([['saved', [2, 0, 0]], ['new', [4, 0, 0]]]));
+  assert.deepEqual(reset.workpieces.map(part => part.position), [[1, 0, 0], [4, 0, 0]]);
+  assert.deepEqual(reset.trajectories, {});
+  assert.equal(reset.station.state, 'idle');
 });

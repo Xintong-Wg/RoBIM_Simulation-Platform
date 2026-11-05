@@ -1,6 +1,31 @@
 import { isFixedCamera, operationPoints, processTasks } from './processSimulation.js';
 import { sceneRobotSystems } from './robotSystems.js';
 
+export function operationLogContext(process, operation) {
+  const tasks = processTasks(process);
+  const task = tasks.find(item => operation.taskId ? item.id === operation.taskId : item.workpieceIds?.includes(operation.workpieceId) || item.id === 'legacy');
+  const duplicateTasks = task && tasks.filter(item => item.name === task.name).length > 1;
+  const taskName = task ? `${task.name || '未命名任务'}${duplicateTasks ? `（编号 ${task.id}）` : ''}` : '未关联任务';
+  const workpiece = process.workpieces?.find(item => item.id === operation.workpieceId);
+  const duplicateParts = workpiece && process.workpieces.filter(item => item.name === workpiece.name).length > 1;
+  const partName = workpiece ? `${workpiece.name || '未命名工件'}${duplicateParts ? `（编号 ${workpiece.id}）` : ''}` : '未关联工件';
+  const duplicateOperations = process.operations.filter(item => item.name === operation.name).length > 1;
+  const operationName = `${operation.name || '未命名工序'}${duplicateOperations ? `（编号 ${operation.id}）` : ''}`;
+  return {
+    operationId: operation.id,
+    workpieceId: workpiece?.id,
+    taskId: task?.id,
+    label: `任务「${taskName}」 / 工件「${partName}」 / 工序「${operationName}」`,
+  };
+}
+
+export function operationErrorEntry(process, operation, error, section = '路径规划') {
+  const context = operationLogContext(process, operation);
+  const message = String(error?.message || error);
+  const reason = message.startsWith(operation.name) ? message.slice(operation.name.length).replace(/^[:：\s]+/, '') : message;
+  return { section, level: 'error', ...context, message: `${context.label}：${reason}` };
+}
+
 export function buildProcessReport(scene, assets, reachability, interference) {
   const process = scene.process || { workpieces: [], operations: [], plans: [] };
   const tasks = processTasks(process);
@@ -13,21 +38,31 @@ export function buildProcessReport(scene, assets, reachability, interference) {
   for (const operation of process.operations) {
     let pointCount = 0;
     try { pointCount = operationPoints(operation, process).length; } catch { /* incomplete operation */ }
-    if ((!operation.robotId && !isFixedCamera(operation)) || !pointCount) entries.push({ section: '仿真场景', level: 'warning', message: `${operation.name}：${!operation.robotId && !isFixedCamera(operation) ? '未指定机器人' : '没有有效工艺点位'}。` });
+    if ((!operation.robotId && !isFixedCamera(operation)) || !pointCount) {
+      const context = operationLogContext(process, operation);
+      entries.push({ section: '仿真场景', level: 'warning', ...context, message: `${context.label}：${!operation.robotId && !isFixedCamera(operation) ? '未指定机器人' : '没有有效工艺点位'}。` });
+    }
   }
   if (!process.operations.length) entries.push({ section: '路径规划', level: 'warning', message: '没有工序可规划；选择零件后添加工序。' });
   for (const result of reachability) {
-    entries.push({ section: '可达性验证', level: result.error ? 'error' : 'success', message: result.error ? `${result.name}：${result.error}` : result.fixedCamera ? `${result.name}：To-hand 固定相机使用场景位姿，无机器人逆解。` : `${result.name}：${result.pointCount} 个点位通过 TCP「${result.tcpToolName || '法兰'}」位置逆解，误差阈值 2 mm；包含 ${result.axisCount} 个运动轴${Number.isFinite(result.maxTiltDeg) ? `，法兰面正方向相对世界 ${result.flangeTargetZSign === 1 ? '+Z' : '-Z'} 的最大偏差 ${result.maxTiltDeg.toFixed(1)}°` : ''}。` });
-    if (!result.error && !result.fixedCamera) entries.push({ section: '路径规划', level: 'success', message: `${result.name}：生成 ${result.pointCount} 组关节位姿，按逐点速度插值回放。` });
-    if (result.cameraResult) entries.push({ section: '虚拟相机', level: result.cameraResult.pointCount ? 'success' : 'warning', message: `${result.name}：视锥与 ROI 内 ${result.cameraResult.sources?.length || 0} 个可见网格表面采样 ${result.cameraResult.pointCount} 个点云点（${result.cameraResult.width} × ${result.cameraResult.height} 条射线）。` });
+    const operation = process.operations.find(item => item.id === result.operationId) || process.operations.find(item => item.name === result.name);
+    const context = operation ? operationLogContext(process, operation) : null;
+    const label = context?.label || result.name;
+    if (result.error) {
+      const section = /规划|路径|HOME/.test(result.error) ? '路径规划' : '可达性验证';
+      entries.push(operation ? operationErrorEntry(process, operation, result.error, section) : { section, level: 'error', message: `${label}：${result.error}` });
+    }
+    else entries.push({ section: '可达性验证', level: 'success', ...context, message: result.fixedCamera ? `${label}：To-hand 固定相机使用场景位姿，无机器人逆解。` : `${label}：${result.pointCount} 个点位通过 TCP「${result.tcpToolName || '法兰'}」逆解；工艺点误差阈值 2 mm，过渡点 30 mm；包含 ${result.axisCount} 个运动轴${Number.isFinite(result.maxTiltDeg) ? `，法兰面正方向相对世界 ${result.flangeTargetZSign === 1 ? '+Z' : '-Z'} 的最大偏差 ${result.maxTiltDeg.toFixed(1)}°` : ''}。` });
+    if (!result.error && !result.fixedCamera) entries.push({ section: '路径规划', level: 'success', ...context, message: `${label}：生成 ${result.pointCount} 组关节位姿，过渡段已采样检查本体碰撞与法兰角度。` });
+    if (result.cameraResult) entries.push({ section: '虚拟相机', level: result.cameraResult.pointCount ? 'success' : 'warning', ...context, message: `${label}：视锥与 ROI 内 ${result.cameraResult.sources?.length || 0} 个可见网格表面采样 ${result.cameraResult.pointCount} 个点云点（${result.cameraResult.width} × ${result.cameraResult.height} 条射线）。` });
   }
   if (!reachability.length && process.operations.length) entries.push({ section: '可达性验证', level: 'warning', message: '没有完成逆解验证；请检查工序机器人和点位配置。' });
   if (process.operations.length && !reachability.some(result => !result.error)) entries.push({ section: '路径规划', level: 'warning', message: '工艺关节轨迹未生成；先解决可达性或工序配置错误。' });
   if (process.plans?.length) entries.push({ section: '路径规划', level: 'info', message: `另有 ${process.plans.length} 条手动 RRTConnect 关节规划结果；该规划目前只检查轴限位。` });
-  if (interference.error) entries.push({ section: '碰撞与干涉', level: 'error', message: `包围盒干涉检查未完成：${interference.error}。` });
-  else if (!interference.checkedSamples) entries.push({ section: '碰撞与干涉', level: 'warning', message: '没有可采样的关节轨迹，包围盒干涉检查未执行。' });
-  else if (interference.candidates.length) entries.push({ section: '碰撞与干涉', level: 'warning', message: `在 ${interference.checkedSamples} 个轨迹采样姿态发现${interference.candidates.length >= 20 ? '至少' : ''} ${interference.candidates.length} 组包围盒重叠候选：${interference.candidates.slice(0, 3).join('；')}${interference.candidates.length > 3 ? '；…' : ''}。需进一步做精确网格检测。` });
-  else entries.push({ section: '碰撞与干涉', level: 'success', message: `${interference.checkedSamples} 个采样姿态未发现机器人与其他设备或非目标零件的包围盒交叠。` });
-  entries.push({ section: '碰撞与干涉', level: 'info', message: '自碰撞、目标工件的预期接触、连续运动段及精确三角网格碰撞尚未检测；不能据此判定真实设备安全。' });
+  if (interference.error) entries.push({ section: '碰撞与干涉', level: 'error', message: `定向包围盒干涉检查未完成：${interference.error}。` });
+  else if (!interference.checkedSamples) entries.push({ section: '碰撞与干涉', level: 'warning', message: '没有可采样的关节轨迹，干涉检查未执行。' });
+  else if (interference.candidates.length) entries.push({ section: '碰撞与干涉', level: 'warning', message: `在 ${interference.checkedSamples} 个轨迹采样姿态发现${interference.candidates.length >= 20 ? '至少' : ''} ${interference.candidates.length} 组定向包围盒重叠候选：${interference.candidates.slice(0, 3).join('；')}${interference.candidates.length > 3 ? '；…' : ''}。需进一步做精确网格检测。` });
+  else entries.push({ section: '碰撞与干涉', level: 'success', message: `${interference.checkedSamples} 个采样姿态未发现机器人本体与场景的定向包围盒交叠。` });
+  entries.push({ section: '碰撞与干涉', level: 'info', message: '非相邻连杆自碰撞已用三角网格确认；场景障碍仍以包围盒筛查。目标工件的预期接触及采样间隔内的连续运动尚未检测。' });
   return entries;
 }

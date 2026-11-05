@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { projectPython } from './python.js';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const apiPort = Number(process.env.PORT || 4174);
@@ -14,7 +15,7 @@ async function apiReady() {
     const response = await fetch(apiUrl, { signal: AbortSignal.timeout(1000) });
     if (!response.ok) return false;
     const data = await response.json();
-    return Array.isArray(data.assets) && Array.isArray(data.scenes);
+    return data.backend === 'python' && Array.isArray(data.assets) && Array.isArray(data.scenes);
   } catch {
     return false;
   }
@@ -30,7 +31,7 @@ process.on('SIGTERM', () => { stop(); process.exit(143); });
 process.on('exit', stop);
 
 if (!(await apiReady())) {
-  backend = spawn(process.execPath, [path.join(appRoot, 'server', 'index.js')], { cwd: appRoot, stdio: 'inherit' });
+  backend = spawn(projectPython(appRoot), ['-m', 'uvicorn', 'server.app:app', '--host', '0.0.0.0', '--port', String(apiPort)], { cwd: appRoot, stdio: 'inherit' });
   backend.on('error', error => { backendError = error; });
   const deadline = Date.now() + 30000;
   while (!(await apiReady())) {

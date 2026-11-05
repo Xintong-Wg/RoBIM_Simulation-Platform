@@ -1,13 +1,33 @@
+import { GANTRY_ASSET_ID, gantryJoints, gantryParameters } from '../parametricGantry.js';
+import { RAIL_ASSET_ID, railJoints, railParameters } from '../parametricRail.js';
+
 export function sceneRobotSystems(instances, assets) {
   const byAsset = new Map(assets.map(asset => [asset.id, asset]));
   return instances.flatMap(instance => {
     const asset = byAsset.get(instance.assetId);
     const systems = asset?.urdfSystems?.systems || [];
-    if (systems.length) return systems.map(system => ({ ...system, instanceId: instance.id, label: `${instance.name} / ${system.name}` }));
+    if (systems.length) return systems.filter(system => !instance.removedLinks?.includes(system.baseLink) && !system.linkNames?.some(link => instance.removedLinks?.includes(link) && !system.toolLinks?.includes(link))).map(system => ({ ...system, instanceId: instance.id, label: `${instance.name} / ${system.name}` }));
     const joints = asset?.joints?.filter(joint => joint.type === 'revolute' || joint.type === 'continuous') || [];
     if (joints.length < 4) return [];
     return [{ id: 'default', name: instance.name, instanceId: instance.id, label: instance.name, jointNames: joints.map(joint => joint.name), externalJointNames: [], linkNames: asset.links || [], tipLink: asset.metadata?.snapPoints?.find(point => point.id === 'flange')?.link || 'flange' }];
   });
+}
+
+export function externalAxesForRobot(instances, assets, system) {
+  if (!system) return [];
+  const byId = new Map(instances.map(instance => [instance.id, instance]));
+  const byAsset = new Map(assets.map(asset => [asset.id, asset]));
+  const axes = [];
+  let current = byId.get(system.instanceId);
+  const visited = new Set();
+  while (current && !visited.has(current.id)) {
+    visited.add(current.id);
+    const asset = byAsset.get(current.assetId);
+    const definitions = current.assetId === RAIL_ASSET_ID ? railJoints(railParameters(current.parameters)) : current.assetId === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(current.parameters)) : asset?.joints || [];
+    for (const joint of definitions) if (joint.type !== 'fixed' && (current.id !== system.instanceId || system.externalJointNames?.includes(joint.name))) axes.push({ key: `${current.id}:${joint.name}`, name: joint.name, label: `${current.name} / ${joint.name}`, unit: joint.type === 'prismatic' ? 'mm' : '°' });
+    current = byId.get(current.parentId);
+  }
+  return axes;
 }
 
 export function robotSystemForOperation(operation, instances, assets) {
@@ -49,8 +69,9 @@ export function operationAllowsAxis(operation, system, instanceId, jointName, in
 
 export function preferredTcpTool(tools, operation) {
   if (operation.tcpToolId) return tools.find(tool => tool.id === operation.tcpToolId) || null;
-  return tools.find(tool => tool.kind === operation.type && tool.active)
-    || tools.find(tool => tool.kind === operation.type)
+  const kind = operation.type === 'waiting' || operation.type === 'home' ? 'handling' : operation.type;
+  return tools.find(tool => tool.kind === kind && tool.active)
+    || tools.find(tool => tool.kind === kind)
     || tools.find(tool => tool.active)
     || tools[0]
     || null;

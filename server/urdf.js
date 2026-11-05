@@ -1,18 +1,23 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
+import * as THREE from 'three';
 import { RAIL_ASSET_ID, railUrdf } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, gantryUrdf } from '../parametricGantry.js';
+import { MARKER_ASSET_ID, markerHeight, markerKind, markerSize } from '../markerZone.js';
 
 const parser = new DOMParser({ onError: (level, message) => { if (level !== 'warning') throw new Error(message); } });
 const serializer = new XMLSerializer();
+
+export const normalizeUrdfSource = source => source.replace(/^\uFEFF/, '');
+const parseUrdf = source => parser.parseFromString(normalizeUrdfSource(source), 'text/xml');
 
 export function safeName(value) {
   return String(value || '').replace(/[^a-zA-Z0-9._-]/g, '_').replace(/^\.+/, '') || 'file';
 }
 
 export function readJoints(source) {
-  const robot = parser.parseFromString(source, 'text/xml').documentElement;
+  const robot = parseUrdf(source).documentElement;
   if (robot.tagName !== 'robot') throw new Error('文件不是有效的 URDF robot');
   return Array.from(robot.getElementsByTagName('joint')).flatMap(joint => {
     const type = joint.getAttribute('type');
@@ -27,13 +32,13 @@ export function readJoints(source) {
 }
 
 export function readLinks(source) {
-  const robot = parser.parseFromString(source, 'text/xml').documentElement;
+  const robot = parseUrdf(source).documentElement;
   if (robot.tagName !== 'robot') throw new Error('文件不是有效的 URDF robot');
   return Array.from(robot.getElementsByTagName('link'), link => link.getAttribute('name')).filter(Boolean);
 }
 
 export function readUrdfSystems(source) {
-  const robot = parser.parseFromString(source, 'text/xml').documentElement;
+  const robot = parseUrdf(source).documentElement;
   if (robot.tagName !== 'robot') throw new Error('文件不是有效的 URDF robot');
   const links = new Set(Array.from(robot.getElementsByTagName('link'), link => link.getAttribute('name')).filter(Boolean));
   const joints = Array.from(robot.getElementsByTagName('joint'), joint => ({
@@ -135,7 +140,7 @@ export function resolveMesh(asset, uri) {
 }
 
 export function replaceStepReferences(source, replacements) {
-  const document = parser.parseFromString(source, 'text/xml');
+  const document = parseUrdf(source);
   if (document.documentElement.tagName !== 'robot') throw new Error('文件不是有效的 URDF robot');
   for (const mesh of Array.from(document.getElementsByTagName('mesh'))) {
     const uri = mesh.getAttribute('filename') || '';
@@ -174,28 +179,45 @@ export function exportScene(scene, assets, resourceRoot, exportRoot) {
     const asset = assetById.get(instance.assetId);
     if (!asset) throw new Error(`资源不存在：${instance.assetId}`);
     const prefix = `n_${safeName(instance.id)}_`;
-    const source = asset.id === RAIL_ASSET_ID
+    const source = asset.id === MARKER_ASSET_ID
+      ? parser.parseFromString(`<robot name="marker"><link name="body"><visual>${instance.markerType === 'interference' ? `<origin xyz="0 0 ${markerHeight(instance) / 2}" rpy="0 0 0"/>` : ''}<geometry><box size="${markerSize(instance.markerSize).join(' ')} ${markerHeight(instance)}"/></geometry><material name="marker"><color rgba="${new THREE.Color(markerKind(instance.markerType).color).toArray().join(' ')} 0.35"/></material></visual></link></robot>`, 'text/xml')
+      : asset.id === RAIL_ASSET_ID
       ? parser.parseFromString(railUrdf(instance.parameters), 'text/xml')
       : asset.id === GANTRY_ASSET_ID
       ? parser.parseFromString(gantryUrdf(instance.parameters), 'text/xml')
       : asset.urdf
-      ? parser.parseFromString(fs.readFileSync(path.join(resourceRoot, 'assets', asset.id, asset.urdf), 'utf8'), 'text/xml')
+      ? parseUrdf(fs.readFileSync(path.join(resourceRoot, 'assets', asset.id, asset.urdf), 'utf8'))
       : parser.parseFromString(`<robot name="mesh"><link name="body"><visual><geometry><mesh filename="${asset.files.find(file => /\.stl$/i.test(file))}" scale="${asset.unit === 'mm' ? '0.001 0.001 0.001' : '1 1 1'}"/></geometry></visual></link></robot>`, 'text/xml');
     const sourceRobot = source.documentElement;
     if (sourceRobot.tagName !== 'robot') throw new Error(`无效 URDF：${asset.name}`);
     const linkElements = Array.from(sourceRobot.getElementsByTagName('link'));
     const jointElements = Array.from(sourceRobot.getElementsByTagName('joint'));
     if (!linkElements.length) throw new Error(`URDF 没有 link：${asset.name}`);
-    const childNames = new Set(jointElements.map(joint => joint.getElementsByTagName('child')[0]?.getAttribute('link')));
-    const rootLinks = linkElements.map(link => link.getAttribute('name')).filter(name => !childNames.has(name));
+    const removedLinks = new Set(instance.removedLinks || []);
+    if (removedLinks.size) {
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const joint of jointElements) {
+          const parent = joint.getElementsByTagName('parent')[0]?.getAttribute('link');
+          const child = joint.getElementsByTagName('child')[0]?.getAttribute('link');
+          if (removedLinks.has(parent) && !removedLinks.has(child)) { removedLinks.add(child); changed = true; }
+        }
+      }
+    }
+    const remainingLinks = linkElements.filter(link => !removedLinks.has(link.getAttribute('name')));
+    const remainingJoints = jointElements.filter(joint => !removedLinks.has(joint.getElementsByTagName('child')[0]?.getAttribute('link')) && !removedLinks.has(joint.getElementsByTagName('parent')[0]?.getAttribute('link')));
+    const childNames = new Set(remainingJoints.map(joint => joint.getElementsByTagName('child')[0]?.getAttribute('link')));
+    const rootLinks = remainingLinks.map(link => link.getAttribute('name')).filter(name => !childNames.has(name));
     if (rootLinks.length !== 1) throw new Error(`URDF 必须有唯一根 link：${asset.name}`);
     roots.set(instance.id, `${prefix}${rootLinks[0]}`);
 
-    for (const link of linkElements) {
+    for (const link of remainingLinks) {
       const clone = document.importNode(link, true);
       clone.setAttribute('name', `${prefix}${link.getAttribute('name')}`);
       const offset = instance.meshOffsets?.[link.getAttribute('name')];
-      if (offset?.length === 3 && offset.some(value => Number(value) !== 0)) {
+      const rotation = instance.meshRotations?.[link.getAttribute('name')];
+      if (offset?.length === 3 && offset.some(value => Number(value) !== 0) || rotation?.length === 3 && rotation.some(value => Number(value) !== 0)) {
         for (const tag of ['visual', 'collision']) {
           for (const geometry of Array.from(clone.getElementsByTagName(tag))) {
             let origin = Array.from(geometry.childNodes).find(node => node.nodeType === 1 && node.tagName === 'origin');
@@ -203,8 +225,17 @@ export function exportScene(scene, assets, resourceRoot, exportRoot) {
               origin = document.createElement('origin');
               geometry.insertBefore(origin, geometry.firstChild);
             }
-            const xyz = (origin.getAttribute('xyz') || '0 0 0').trim().split(/\s+/).map(Number);
-            origin.setAttribute('xyz', xyz.map((value, index) => value + Number(offset[index])).join(' '));
+            if (offset?.length === 3) {
+              const xyz = (origin.getAttribute('xyz') || '0 0 0').trim().split(/\s+/).map(Number);
+              origin.setAttribute('xyz', xyz.map((value, index) => value + Number(offset[index])).join(' '));
+            }
+            if (rotation?.length === 3) {
+              const rpy = (origin.getAttribute('rpy') || '0 0 0').trim().split(/\s+/).map(Number);
+              const base = new THREE.Quaternion().setFromEuler(new THREE.Euler(...rpy, 'ZYX'));
+              const extra = new THREE.Quaternion().setFromEuler(new THREE.Euler(...rotation, 'ZYX'));
+              const combined = new THREE.Euler().setFromQuaternion(base.multiply(extra), 'ZYX');
+              origin.setAttribute('rpy', [combined.x, combined.y, combined.z].join(' '));
+            }
           }
         }
       }
@@ -221,9 +252,27 @@ export function exportScene(scene, assets, resourceRoot, exportRoot) {
       }
       robot.appendChild(clone);
     }
-    for (const joint of jointElements) {
+    for (const joint of remainingJoints) {
       const clone = document.importNode(joint, true);
       clone.setAttribute('name', `${prefix}${joint.getAttribute('name')}`);
+      const childLink = joint.getElementsByTagName('child')[0]?.getAttribute('link');
+      const linkOffset = instance.linkOffsets?.[childLink];
+      const linkRotation = instance.linkRotations?.[childLink];
+      if (linkOffset?.some(value => Number(value) !== 0) || linkRotation?.some(value => Number(value) !== 0)) {
+        let origin = Array.from(clone.childNodes).find(node => node.nodeType === 1 && node.tagName === 'origin');
+        if (!origin) { origin = document.createElement('origin'); clone.appendChild(origin); }
+        if (linkOffset?.length === 3) {
+          const xyz = (origin.getAttribute('xyz') || '0 0 0').trim().split(/\s+/).map(Number);
+          origin.setAttribute('xyz', xyz.map((value, index) => value + Number(linkOffset[index])).join(' '));
+        }
+        if (linkRotation?.length === 3) {
+          const rpy = (origin.getAttribute('rpy') || '0 0 0').trim().split(/\s+/).map(Number);
+          const base = new THREE.Quaternion().setFromEuler(new THREE.Euler(...rpy, 'ZYX'));
+          const extra = new THREE.Quaternion().setFromEuler(new THREE.Euler(...linkRotation, 'ZYX'));
+          const combined = new THREE.Euler().setFromQuaternion(base.multiply(extra), 'ZYX');
+          origin.setAttribute('rpy', [combined.x, combined.y, combined.z].join(' '));
+        }
+      }
       if (['prismatic', 'revolute', 'continuous'].includes(joint.getAttribute('type')) && !joint.getElementsByTagName('mimic').length) {
         initialJointStates[clone.getAttribute('name')] = Number(instance.jointValues?.[joint.getAttribute('name')] || 0);
       }
@@ -237,6 +286,7 @@ export function exportScene(scene, assets, resourceRoot, exportRoot) {
 
   for (const instance of scene.instances) {
     if (instance.parentId && !instanceById.has(instance.parentId)) throw new Error(`父零件不存在：${instance.parentId}`);
+    if (instance.parentLink && instanceById.get(instance.parentId)?.removedLinks?.includes(instance.parentLink)) throw new Error(`挂载部件已删除：${instance.parentLink}`);
     const joint = document.createElement('joint');
     joint.setAttribute('name', `place_${safeName(instance.id)}`);
     joint.setAttribute('type', 'fixed');

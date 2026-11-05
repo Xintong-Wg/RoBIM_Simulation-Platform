@@ -3,13 +3,38 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ensureRobotBaseSnap, exportScene, readJoints, readLinks, readUrdfSystems, replaceStepReferences } from './urdf.js';
+import { ensureRobotBaseSnap, exportScene, normalizeUrdfSource, readJoints, readLinks, readUrdfSystems, replaceStepReferences } from './urdf.js';
 import { availableTcpTools, emptyProcess, scheduleStation, stationSignals } from '../src/processSimulation.js';
 import { defaultToolLink, operationAllowsAxis, preferredTcpTool, robotSystemForOperation, sceneRobotSystems } from '../src/robotSystems.js';
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters, gantryUrdf } from '../parametricGantry.js';
 
 test('reads selectable component links from URDF', () => {
   assert.deepEqual(readLinks('<robot name="rgv"><link name="rail_link"/><link name="carriage_link"/><link name="transfer_link"/></robot>'), ['rail_link', 'carriage_link', 'transfer_link']);
+});
+
+test('accepts UTF-8 BOM in imported and existing URDF files', () => {
+  const source = '\uFEFF<?xml version="1.0"?><robot name="station"><link name="base"/><link name="carriage"/><joint name="travel" type="prismatic"><parent link="base"/><child link="carriage"/><limit lower="-1" upper="1"/></joint></robot>';
+  assert.equal(normalizeUrdfSource(source).charCodeAt(0), 60);
+  assert.deepEqual(readLinks(source), ['base', 'carriage']);
+  assert.deepEqual(readJoints(source), [{ name: 'travel', type: 'prismatic', lower: -1, upper: 1 }]);
+  assert.equal(readUrdfSystems(source).externalAxes[0].name, 'travel');
+  assert.match(replaceStepReferences(source, new Map()), /^<\?xml/);
+
+  const resourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bom-library-'));
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'bom-export-'));
+  try {
+    const asset = { id: 'station', name: 'station', urdf: 'station.urdf', files: ['station.urdf'] };
+    const assetRoot = path.join(resourceRoot, 'assets', asset.id);
+    fs.mkdirSync(assetRoot, { recursive: true });
+    fs.mkdirSync(path.join(output, 'urdf'));
+    fs.mkdirSync(path.join(output, 'meshes'));
+    fs.writeFileSync(path.join(assetRoot, asset.urdf), source);
+    exportScene({ instances: [{ id: 'station-one', assetId: asset.id, position: [0, 0, 0], rotation: [0, 0, 0] }] }, [asset], resourceRoot, output);
+    assert.match(fs.readFileSync(path.join(output, 'urdf', 'scene.urdf'), 'utf8'), /n_station-one_carriage/);
+  } finally {
+    fs.rmSync(resourceRoot, { recursive: true, force: true });
+    fs.rmSync(output, { recursive: true, force: true });
+  }
 });
 
 test('integrated URDF separates robot arms, shared external axes and fixed attachments', () => {
@@ -38,6 +63,7 @@ test('integrated URDF separates robot arms, shared external axes and fixed attac
   ] };
   const systems = sceneRobotSystems([instance], [asset]);
   assert.equal(systems.length, 2);
+  assert.deepEqual(sceneRobotSystems([{ ...instance, removedLinks: ['robot_a_base', 'robot_a_link_1'] }], [asset]).map(system => system.name), ['robot_b']);
   assert.equal(robotSystemForOperation({ robotId: instance.id, robotSystemId: systems[1].id }, [instance], [asset]).name, 'robot_b');
   assert.deepEqual(availableTcpTools([instance], instance.id, systems[0]).map(tool => tool.id), ['a']);
   assert.equal(preferredTcpTool(availableTcpTools([instance], instance.id, systems[0]), { tcpToolId: 'a', type: 'cutting' }).id, 'a');
@@ -187,6 +213,47 @@ test('mesh offsets change exported visual and collision origins without moving j
     assert.match(urdf, /<visual><origin xyz="1\.1 1\.8 3\.3"/);
     assert.match(urdf, /<collision><origin xyz="0\.1 -0\.2 0\.3"/);
     assert.match(urdf, /name="place_one"[\s\S]*?origin xyz="4 5 6"/);
+  } finally {
+    fs.rmSync(resourceRoot, { recursive: true, force: true });
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test('deleted station branches leave other URDF systems intact', () => {
+  const resourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'station-delete-library-'));
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'station-delete-export-'));
+  try {
+    const asset = { id: 'station', name: '小站', urdf: 'station.urdf', files: ['station.urdf'] };
+    const assetRoot = path.join(resourceRoot, 'assets', asset.id);
+    fs.mkdirSync(assetRoot, { recursive: true });
+    fs.mkdirSync(path.join(output, 'urdf'));
+    fs.mkdirSync(path.join(output, 'meshes'));
+    fs.writeFileSync(path.join(assetRoot, asset.urdf), '<robot name="station"><link name="base"/><link name="robot_a"/><link name="tool_a"/><link name="fixture"/><joint name="mount_a" type="fixed"><parent link="base"/><child link="robot_a"/></joint><joint name="tool_mount" type="fixed"><parent link="robot_a"/><child link="tool_a"/></joint><joint name="fixture_mount" type="fixed"><parent link="base"/><child link="fixture"/></joint></robot>');
+    exportScene({ instances: [{ id: 'station-one', assetId: asset.id, position: [0, 0, 0], rotation: [0, 0, 0], removedLinks: ['robot_a'] }] }, [asset], resourceRoot, output);
+    const urdf = fs.readFileSync(path.join(output, 'urdf', 'scene.urdf'), 'utf8');
+    assert.doesNotMatch(urdf, /n_station-one_robot_a|n_station-one_tool_a|mount_a|tool_mount/);
+    assert.match(urdf, /n_station-one_fixture/);
+    assert.match(urdf, /fixture_mount/);
+  } finally {
+    fs.rmSync(resourceRoot, { recursive: true, force: true });
+    fs.rmSync(output, { recursive: true, force: true });
+  }
+});
+
+test('per-link rotation updates visual origins without rotating joints', () => {
+  const resourceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'link-rotation-library-'));
+  const output = fs.mkdtempSync(path.join(os.tmpdir(), 'link-rotation-export-'));
+  try {
+    const asset = { id: 'station', name: 'station', urdf: 'station.urdf', files: ['station.urdf'] };
+    const assetRoot = path.join(resourceRoot, 'assets', asset.id);
+    fs.mkdirSync(assetRoot, { recursive: true });
+    fs.mkdirSync(path.join(output, 'urdf'));
+    fs.mkdirSync(path.join(output, 'meshes'));
+    fs.writeFileSync(path.join(assetRoot, asset.urdf), '<robot name="station"><link name="base"/><link name="fixture"><visual><geometry><box size="1 1 1"/></geometry></visual></link><joint name="fixture_mount" type="fixed"><parent link="base"/><child link="fixture"/><origin rpy="0 0 0"/></joint></robot>');
+    exportScene({ instances: [{ id: 'one', assetId: asset.id, position: [0, 0, 0], rotation: [0, 0, 0], meshRotations: { fixture: [0, 0, Math.PI / 2] }, linkOffsets: { fixture: [1, 2, 3] }, linkRotations: { fixture: [0, 0, Math.PI / 4] } }] }, [asset], resourceRoot, output);
+    const urdf = fs.readFileSync(path.join(output, 'urdf', 'scene.urdf'), 'utf8');
+    assert.match(urdf, /visual><origin rpy="0 0 1\.5707963267948963"/);
+    assert.match(urdf, /fixture_mount[\s\S]*?origin rpy="0 0 0\.7853981633974484" xyz="1 2 3"/);
   } finally {
     fs.rmSync(resourceRoot, { recursive: true, force: true });
     fs.rmSync(output, { recursive: true, force: true });

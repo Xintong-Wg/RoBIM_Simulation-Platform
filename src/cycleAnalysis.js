@@ -31,10 +31,11 @@ export function analyzeTaskCycle(process, task, instances = [], assets = []) {
     }
   }
   for (const row of rows) {
-    const dependency = rows.find(item => item.operation.id === row.operation.dependsOn);
-    if (row.operation.dependsOn && !dependency) warnings.push(`${row.name}：前置工序不在本任务的可计算工序中。`);
-    if (dependency && dependency.endSeconds === undefined) warnings.push(`${row.name}：前置工序排在本工序之后，当前估算未计入该等待。`);
-    let startSeconds = dependency?.endSeconds || 0;
+    const dependencyIds = row.operation.dependsOnIds?.length ? row.operation.dependsOnIds : row.operation.dependsOn ? [row.operation.dependsOn] : [];
+    const dependencies = dependencyIds.map(id => rows.find(item => item.operation.id === id));
+    if (dependencies.some(item => !item)) warnings.push(`${row.name}：前置工序不在本任务的可计算工序中。`);
+    if (dependencies.some(item => item && item.endSeconds === undefined)) warnings.push(`${row.name}：前置工序排在本工序之后，当前估算未计入该等待。`);
+    let startSeconds = Math.max(0, ...dependencies.map(item => item?.endSeconds || 0));
     let shifted;
     do {
       shifted = false;
