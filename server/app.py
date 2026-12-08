@@ -19,7 +19,8 @@ from starlette.background import BackgroundTask
 from server.urdf import (GANTRY_ID, GANTRY_MESHES, MARKER_ID, RAIL_ID, ensure_robot_base_snap,
                          export_scene, gantry_joints, parse_robot, rail_joints, read_joints, read_links,
                          read_urdf_file, read_urdf_systems, replace_step_references, safe_name)
-from server.workflows import skills, template_path, validate_workflow
+from server.workflows import skills, validate_workflow
+from server.workflow_library import WorkflowLibrary
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -248,36 +249,64 @@ def workflow_skills():
 
 @app.get('/api/workflows')
 def list_workflows():
-    return [read_json(path, {}) for path in WORKFLOWS_ROOT.glob('*.json')]
+    return WorkflowLibrary(WORKFLOWS_ROOT).workflows()
+
+
+@app.get('/api/workflow-library')
+def workflow_library():
+    return WorkflowLibrary(WORKFLOWS_ROOT).snapshot()
+
+
+@app.get('/api/workflow-library/index')
+def workflow_library_index():
+    return WorkflowLibrary(WORKFLOWS_ROOT).index()
+
+
+@app.post('/api/workflow-folders', status_code=201)
+def create_workflow_folder(body: dict):
+    return WorkflowLibrary(WORKFLOWS_ROOT).save_folder(body)
+
+
+@app.patch('/api/workflow-folders/{folder_id}')
+def update_workflow_folder(folder_id: str, body: dict):
+    return WorkflowLibrary(WORKFLOWS_ROOT).save_folder(body, folder_id)
+
+
+@app.delete('/api/workflow-folders/{folder_id}', status_code=204)
+def delete_workflow_folder(folder_id: str):
+    WorkflowLibrary(WORKFLOWS_ROOT).delete_folder(folder_id)
+
+
+@app.get('/api/workflows/{template_id}/versions')
+def workflow_versions(template_id: str):
+    return WorkflowLibrary(WORKFLOWS_ROOT).versions(template_id)
+
+
+@app.get('/api/workflows/{template_id}/versions/{version}')
+def workflow_version(template_id: str, version: int):
+    return WorkflowLibrary(WORKFLOWS_ROOT).version(template_id, version)
+
+
+@app.patch('/api/workflows/{template_id}/location')
+def move_workflow(template_id: str, body: dict):
+    return WorkflowLibrary(WORKFLOWS_ROOT).move_workflow(template_id, body)
 
 
 @app.post('/api/workflows', status_code=201)
 def create_workflow(workflow: dict):
     validate_workflow(workflow, skills(SKILLS_ROOT))
-    template_id = uuid.uuid4().hex[:12]
-    value = {**workflow, 'id': template_id, 'version': 1}
-    write_json(template_path(WORKFLOWS_ROOT, template_id), value)
-    return value
+    return WorkflowLibrary(WORKFLOWS_ROOT).save(workflow)
 
 
 @app.put('/api/workflows/{template_id}')
 def save_workflow(template_id: str, workflow: dict):
-    path = template_path(WORKFLOWS_ROOT, template_id)
-    if not path.exists():
-        raise HTTPException(404, '流程模板不存在')
     validate_workflow(workflow, skills(SKILLS_ROOT))
-    previous = read_json(path, {})
-    value = {**workflow, 'id': template_id, 'version': previous.get('version', 0) + 1}
-    write_json(path, value)
-    return value
+    return WorkflowLibrary(WORKFLOWS_ROOT).save(workflow, template_id)
 
 
 @app.delete('/api/workflows/{template_id}', status_code=204)
 def delete_workflow(template_id: str):
-    path = template_path(WORKFLOWS_ROOT, template_id)
-    if not path.exists():
-        raise HTTPException(404, '流程模板不存在')
-    path.unlink()
+    WorkflowLibrary(WORKFLOWS_ROOT).delete_workflow(template_id)
 
 
 @app.post('/api/assets', status_code=201)
@@ -408,6 +437,9 @@ def delete_asset(asset_id: str):
 def save_scene(scene_id: str, scene: dict):
     if scene.get('id') != scene_id or not isinstance(scene.get('instances'), list):
         raise ValueError('场景数据格式错误')
+    expected_updated_at = scene.pop('expectedUpdatedAt', None)
+    if expected_updated_at is not None and read_json(scene_path(scene_id), {}).get('updatedAt') != expected_updated_at:
+        raise HTTPException(409, '目标场景已更新，请重新打开下发弹窗后再试')
     scene['name'] = scene.get('name', '').strip() if isinstance(scene.get('name'), str) else ''
     scene['description'] = scene.get('description', '').strip() if isinstance(scene.get('description'), str) else ''
     if not scene['name'] or len(scene['name']) > 100 or len(scene['description']) > 1000:

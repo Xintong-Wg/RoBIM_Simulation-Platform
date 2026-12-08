@@ -8,7 +8,7 @@ import { PartInspectorPanel } from './PartInspectorPanel.jsx';
 import { ModelSimplifier } from './ModelSimplifier.jsx';
 import { ProcessInspector, ProcessTaskTree } from './ProcessPanel.jsx';
 import { ProcessConfig } from './ProcessConfig.jsx';
-import { applyWorkflowToProcess } from './workflowMapping.js';
+import { dispatchWorkflow } from './workflowLibrary.js';
 import { ProcessLog } from './ProcessLog.jsx';
 import { TcpEditorDialog } from './TcpEditorDialog.jsx';
 import { buildProcessReport, operationErrorEntry } from './processReport.js';
@@ -775,7 +775,18 @@ export default function App() {
         return result.trajectories;
       }} />}
     </div>
-    {workspaceTab === 'process-config' && <ProcessConfig scene={scene} assets={assets} onApply={(workflow, workpieceIds) => { const next = applyWorkflowToProcess(sceneRef.current, assetsRef.current, workflow, workpieceIds); setScene(current => ({ ...current, process: next })); setWorkspaceTab('process'); setNotice(`流程已应用到 ${workpieceIds.length} 个工件；请在工艺仿真中规划运行`); }} />}
+    {workspaceTab === 'process-config' && <ProcessConfig scene={scene} scenes={scenes} assets={assets} selection={processSelection} onDispatch={async (workflow, target) => {
+      const source = target.scene.id === sceneRef.current.id ? sceneRef.current : target.scene;
+      const next = dispatchWorkflow(source, assetsRef.current, workflow, target);
+      const response = await api(`/api/scenes/${source.id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...next, expectedUpdatedAt: source.updatedAt }) });
+      const saved = await response.json();
+      setScenes(current => [saved, ...current.filter(item => item.id !== saved.id)]);
+      if (sceneRef.current.id === saved.id) {
+        processStartPositionsRef.current.delete(saved.id);
+        setScene(saved); setProcessSelection({ type: 'task', id: target.taskId }); setProcessPoint(null); setProcessSnap(null);
+      }
+      setNotice(`流程 v${workflow.version} 已下发并保存到「${saved.name}」的 ${target.workpieceIds.length} 个工件；请重新规划`);
+    }} />}
     <ModelSimplifier active={workspaceTab === 'simplify'} assets={assets} onAssetsCreated={created => { setAssets(current => [...current, ...created]); setActiveTab('assets'); setActiveAssetGroup(created[0]?.group || defaultAssetGroup(created[0])); setWorkspaceTab('scene'); setNotice(`已将 ${created.length} 个简化零部件加入设备资源库`); }} />
     {workspaceTab === 'scene' && tcpContextMenu && <div className="tcp-context-backdrop" onClick={() => setTcpContextMenu(null)}><div className="tcp-context-menu" style={{ left: Math.min(tcpContextMenu.x, window.innerWidth - 150), top: Math.min(tcpContextMenu.y, window.innerHeight - 50) }} onClick={event => event.stopPropagation()}><button onClick={() => { setTcpEditor(tcpContextMenu); setTcpContextMenu(null); }}>设置 TCP</button></div></div>}
     {workspaceTab === 'scene' && activeTab === 'assets' && assetContextMenu && <div className="asset-menu-backdrop" onClick={() => setAssetContextMenu(null)} onContextMenu={event => { event.preventDefault(); setAssetContextMenu(null); }}><div className="asset-context-menu" role="menu" aria-label={`${assetContextMenu.asset.name} 资源操作`} style={{ left: Math.max(8, Math.min(assetContextMenu.x, window.innerWidth - 330)), top: Math.max(8, Math.min(assetContextMenu.y, window.innerHeight - 170)) }} onClick={event => event.stopPropagation()} onMouseLeave={() => setMoveSubmenuOpen(false)}><button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={moveSubmenuOpen} onMouseEnter={() => setMoveSubmenuOpen(true)} onClick={() => setMoveSubmenuOpen(true)}>移动至 <ChevronRight size={14} /></button>{moveSubmenuOpen && <div className="asset-context-submenu" role="menu" aria-label="资源分组">{assetGroups.map(group => <button type="button" role="menuitem" key={group.id} onClick={() => moveAssetToGroup(assetContextMenu.asset, group.id)}>{group.label}{(assetContextMenu.asset.group || defaultAssetGroup(assetContextMenu.asset)) === group.id && <Check size={14} />}</button>)}</div>}</div></div>}

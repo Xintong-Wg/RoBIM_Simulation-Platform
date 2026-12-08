@@ -1,11 +1,37 @@
-import { memo, useCallback, useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Position, addEdge, useEdgesState, useNodesState, useReactFlow } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { ChevronDown, GitBranch, House, Magnet, Play, Save, ScanLine, Settings2, Upload } from 'lucide-react';
+import { ChevronDown, GitBranch, House, Magnet, ScanLine, Settings2, Upload } from 'lucide-react';
 import { externalAxesForRobot, sceneRobotSystems } from './robotSystems.js';
 import { availableTcpTools } from './processSimulation.js';
 import { workflowFromProcess } from './workflowMapping.js';
 import { markerZones } from '../markerZone.js';
+import { WorkflowLibraryPanel } from './WorkflowLibraryPanel.jsx';
+import { WorkflowTargetDialog } from './WorkflowTargetDialog.jsx';
+import { ProcessButton, ProcessDialog } from './ProcessUi.jsx';
+import { workflowApi, workflowDocument, workflowFolderPath, workflowJson } from './workflowLibrary.js';
+
+const orientationFields = (flangeLimit, tcpLimit) => [
+  { key: 'flangeReferenceAngleDeg', label: '法兰 +Z 与世界 −Z 的目标夹角', unit: '°', default: 0, min: 0, max: 180 },
+  { key: 'flangeTiltLimitDeg', label: '法兰目标夹角允许偏差', unit: '°', default: flangeLimit, min: 0, max: 360 },
+  { key: 'tcpReferenceAngleDeg', label: 'TCP +Z 与世界 −Z 的目标夹角', unit: '°', default: 0, min: 0, max: 180 },
+  { key: 'tcpTiltLimitDeg', label: 'TCP 目标夹角允许偏差', unit: '°', default: tcpLimit, min: 0, max: 360 },
+];
+const orientationKeys = new Set(['flangeReferenceAngleDeg', 'flangeTiltLimitDeg', 'tcpReferenceAngleDeg', 'tcpTiltLimitDeg']);
+const orientationDefaults = { handling: [20, 10], cutting: [70, 20], home: [20, 10], camera: [360, 45] };
+const fieldsForSkill = skill => {
+  const fields = [...(skill.parameters || [])];
+  if (skill.type === 'handling' && !fields.some(field => field.key === 'pickupAnchor')) fields.unshift({ key: 'pickupAnchor', label: '抓取基准', type: 'select', options: [{ value: 'origin', label: '工件原点' }, { value: 'surface-center', label: '工件上表面中心' }], default: 'origin' });
+  if (skill.type === 'cutting' && !fields.some(field => field.key === 'includeContourDemo')) fields.unshift({ key: 'includeContourDemo', label: '走轮廓边演示路径', type: 'checkbox', default: true });
+  if (skill.type === 'camera') for (const field of [
+    { key: 'photoMs', label: '拍照时间', unit: 'ms', default: 500, min: 1 },
+    { key: 'computeMs', label: '计算等待', unit: 'ms', default: 1000, min: 1 },
+    { key: 'tcpToleranceDeg', label: '成像方向允许误差', unit: '°', default: 45, min: 0, max: 180 },
+  ]) if (!fields.some(item => item.key === field.key)) fields.push(field);
+  const defaults = orientationDefaults[skill.type];
+  if (!defaults) return fields;
+  return [...fields.filter(field => !orientationKeys.has(field.key) && field.key !== 'bevelAngleDeg' && !(skill.type === 'handling' && field.key === 'tcpToleranceDeg')), ...orientationFields(...defaults).filter(field => skill.type !== 'cutting' || !field.key.startsWith('tcp'))];
+};
 
 const fallbackSkills = [
   { type: 'handling', label: '搬运', description: '上料、转运与下料', icon: Magnet, parameters: [{ key: 'handlingType', label: '搬运类型', type: 'select', options: [{ value: 'loading', label: '上料' }, { value: 'unloading', label: '下料' }], default: 'loading' }, { key: 'destinationMode', label: '搬运终点', type: 'select', options: [{ value: 'auto', label: '自动轮询标记点' }, { value: 'specified', label: '指定标记点' }], default: 'auto' }, { key: 'safeHeightMm', label: '安全高度', unit: 'mm', default: 100 }, { key: 'pointSpeedMmS', label: '工艺速度', unit: 'mm/s', default: 200 }, { key: 'tcpToleranceDeg', label: 'TCP 与法兰夹角上限', unit: '°', default: 10, min: 0, max: 180 }, { key: 'flangeTiltLimitDeg', label: '法兰目标方向最大偏角', unit: '°', default: 20, min: 0, max: 180 }, { key: 'useExternalAxes', label: '启用外部轴', unit: '', default: false }] },
@@ -44,46 +70,150 @@ function SkillField({ field, value, onChange }) {
   return <label>{field.label}<small>{field.unit}</small><input type={typeof field.default === 'number' ? 'number' : 'text'} min={field.min} max={field.max} step={typeof field.default === 'number' ? 'any' : undefined} value={value ?? field.default ?? ''} onChange={event => onChange(typeof field.default === 'number' ? Number(event.target.value) : event.target.value)} /></label>;
 }
 
-function WorkflowEditor({ scene, assets, onApply }) {
-  const [skills, setSkills] = useState(fallbackSkills);
-  const [templates, setTemplates] = useState([]);
+function WorkflowEditor({ scene, scenes, assets, selection, onDispatch }) {
+  const [skills, setSkills] = useState(() => fallbackSkills.map(skill => ({ ...skill, parameters: fieldsForSkill(skill) })));
+  const [library, setLibrary] = useState({ folders: [], workflows: [] });
+  const [libraryTab, setLibraryTab] = useState('components');
   const [templateId, setTemplateId] = useState('');
+  const [templateVersion, setTemplateVersion] = useState(null);
   const [templateName, setTemplateName] = useState('新工艺流程');
+  const [description, setDescription] = useState('');
+  const [folderId, setFolderId] = useState(null);
+  const [savedFolder, setSavedFolder] = useState(null);
+  const [savedSignature, setSavedSignature] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [targetDialog, setTargetDialog] = useState(null);
+  const [pendingAction, setPendingAction] = useState(null);
+  const [errorDialog, setErrorDialog] = useState('');
+  const loadGeneration = useRef(0);
   const [loopWorkpieces, setLoopWorkpieces] = useState(true);
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
   const [selectedId, setSelectedId] = useState(null);
   const [notice, setNotice] = useState('');
-  const [selectedWorkpieceIds, setSelectedWorkpieceIds] = useState(() => (scene.process?.workpieces || []).map(item => item.id));
-  const [sourceWorkpieceId, setSourceWorkpieceId] = useState(() => scene.process?.workpieces?.[0]?.id || '');
-  const { screenToFlowPosition } = useReactFlow();
+  const { screenToFlowPosition, fitView } = useReactFlow();
   const selected = nodes.find(node => node.id === selectedId);
   const robots = useMemo(() => sceneRobotSystems(scene.instances, assets), [scene.instances, assets]);
   const selectedRobot = selected && (robots.find(robot => `${robot.instanceId}:${robot.id}` === selected.data.robotKey)
     || robots.find(robot => availableTcpTools(scene.instances, robot.instanceId, robot).some(tool => tool.kind === (selected.data.type === 'waiting' || selected.data.type === 'home' ? 'handling' : selected.data.type)))
     || (robots.length === 1 ? robots[0] : null));
   const externalAxes = useMemo(() => externalAxesForRobot(scene.instances, assets, selectedRobot), [scene.instances, assets, selectedRobot]);
-  const api = async (url, options) => { const response = await fetch(url, options); if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || `请求失败：${response.status}`); return response.json(); };
-  const loadTemplate = useCallback((template, availableSkills = skills) => { setTemplateId(template.id || ''); setTemplateName(template.name || '新工艺流程'); setLoopWorkpieces(template.loopWorkpieces !== false); setNodes((template.nodes || []).map(node => ({ ...node, type: 'workflow', data: { ...node.data, icon: (availableSkills.find(skill => skill.type === node.data?.type) || {}).icon || Settings2 } }))); setEdges(template.edges || []); setSelectedId(null); }, [skills, setNodes, setEdges]);
-
-  useEffect(() => { Promise.all([api('/api/workflow-skills'), api('/api/workflows')]).then(([available, saved]) => { const enriched = [...available.map(item => ({ ...item, icon: item.type === 'handling' ? Magnet : item.type === 'cutting' ? ScanLine : item.type === 'home' ? House : Settings2 })), fallbackSkills.find(item => item.type === 'decision')]; setSkills(enriched); setTemplates(saved); if (scene.process?.operations?.length) loadTemplate(workflowFromProcess(scene.process), enriched); else if (saved[0]) loadTemplate(saved[0], enriched); }).catch(error => setNotice(error.message)); }, []);
+  const loadTemplate = useCallback((template, availableSkills = skills) => {
+    const loadedNodes = (template.nodes || []).map(node => ({ ...node, type: 'workflow', data: { ...node.data,
+      parameters: node.data?.type === 'handling' && node.data.parameters?.tcpTiltLimitDeg == null && node.data.parameters?.tcpToleranceDeg != null ? { ...node.data.parameters, tcpTiltLimitDeg: node.data.parameters.tcpToleranceDeg } : node.data?.parameters || {},
+      icon: (availableSkills.find(skill => skill.type === node.data?.type) || {}).icon || Settings2 } }));
+    const loadedEdges = (template.edges || []).map(edge => ({ ...edge, data: { ...edge.data, branch: edge.branch || edge.data?.branch }, label: edge.branch === 'yes' ? '是' : edge.branch === 'no' ? '否' : edge.label }));
+    setTemplateId(template.id || ''); setTemplateVersion(template.version || null); setTemplateName(template.name || '新工艺流程');
+    setDescription(template.description || ''); setFolderId(template.folderId || null); setSavedFolder(template.folderId || null);
+    setLoopWorkpieces(template.loopWorkpieces !== false); setNodes(loadedNodes); setEdges(loadedEdges); setSelectedId(null);
+    setSavedSignature(JSON.stringify(workflowDocument({ ...template, nodes: loadedNodes, edges: loadedEdges })));
+    requestAnimationFrame(() => requestAnimationFrame(() => fitView({ padding: .2 })));
+  }, [skills, setNodes, setEdges, fitView]);
+  const refreshLibrary = async () => {
+    const next = await workflowApi('/api/workflow-library');
+    setLibrary(next);
+    const current = next.workflows.find(item => item.id === templateId);
+    if (current && folderId === savedFolder) { setFolderId(current.folderId || null); setSavedFolder(current.folderId || null); }
+    return next;
+  };
+  useEffect(() => {
+    let active = true;
+    Promise.all([workflowApi('/api/workflow-skills'), workflowApi('/api/workflow-library')]).then(async ([available, saved]) => {
+      const enriched = [...available.map(item => ({ ...item, parameters: fieldsForSkill(item), icon: item.type === 'handling' ? Magnet : item.type === 'cutting' ? ScanLine : item.type === 'home' ? House : Settings2 })), fallbackSkills.find(item => item.type === 'decision')];
+      if (!active) return;
+      setSkills(enriched); setLibrary(saved);
+      let draft;
+      try { draft = JSON.parse(sessionStorage.getItem(`robim-workflow-draft:${scene.id}`) || 'null'); } catch {}
+      const linked = scene.process?.workflow;
+      const initial = saved.workflows.find(item => item.id === linked?.id) || saved.workflows[0];
+      if (draft && (!draft.id || saved.workflows.some(item => item.id === draft.id))) {
+        loadTemplate(draft, enriched); setSavedSignature(draft.savedSignature); setSavedFolder(draft.savedFolder || null);
+      } else if (initial) {
+        loadTemplate(initial, enriched);
+      } else if (scene.process?.operations?.length) {
+        loadTemplate({ ...workflowFromProcess(scene.process), id: '', version: null }, enriched);
+      } else loadTemplate({ name: '新工艺流程', nodes: [], edges: [] }, enriched);
+      setReady(true);
+    }).catch(error => { if (active) { setNotice(error.message); setErrorDialog(error.message); } });
+    return () => { active = false; };
+  }, []);
   const onConnect = useCallback(connection => setEdges(current => addEdge({ ...connection, id: `edge-${crypto.randomUUID().slice(0, 8)}`, data: { branch: connection.sourceHandle === 'yes' || connection.sourceHandle === 'no' ? connection.sourceHandle : undefined } }, current)), [setEdges]);
   const addSkill = skill => { const node = makeNode(skill, nodes.length); setNodes(current => [...current, node]); setSelectedId(node.id); };
-  const newTemplate = () => { setTemplateId(''); setTemplateName('新工艺流程'); setLoopWorkpieces(true); setNodes([]); setEdges([]); setSelectedId(null); setNotice(''); };
+  const newTemplate = (destination = null) => { loadTemplate({ name: '新工艺流程', folderId: destination, nodes: [], edges: [] }); setNotice(''); };
   const updateSelected = patch => setNodes(current => current.map(node => node.id === selectedId ? { ...node, data: { ...node.data, ...patch } } : node));
   const handlingParameters = selected?.data.type === 'handling' ? selected.data.parameters || {} : null;
   const handlingZoneType = handlingParameters?.handlingType === 'unloading' ? 'unloading' : 'placement';
   const handlingZones = markerZones(scene, handlingZoneType);
-  const graph = useMemo(() => ({ name: templateName, loopWorkpieces, nodes: nodes.map(({ data, ...node }) => ({ ...node, data: { ...data, icon: undefined } })), edges: edges.map(edge => ({ ...edge, branch: edge.data?.branch })) }), [templateName, loopWorkpieces, nodes, edges]);
-  const save = async () => { try { const saved = await api(templateId ? `/api/workflows/${templateId}` : '/api/workflows', { method: templateId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(graph) }); setTemplateId(saved.id); setTemplateName(saved.name); setTemplates(current => [...current.filter(item => item.id !== saved.id), saved]); setNotice(`已保存流程 v${saved.version}`); } catch (error) { setNotice(error.message); } };
-  useEffect(() => { setSelectedWorkpieceIds(current => current.filter(id => scene.process?.workpieces?.some(item => item.id === id))); setSourceWorkpieceId(current => scene.process?.workpieces?.some(item => item.id === current) ? current : scene.process?.workpieces?.[0]?.id || ''); }, [scene.process?.workpieces]);
-  const apply = () => { if (!nodes.length) return setNotice('请先添加至少一个工艺组件'); if (!selectedWorkpieceIds.length) return setNotice('请至少选择一个要应用流程的工件'); try { onApply?.({ ...graph, id: templateId, version: templates.find(item => item.id === templateId)?.version || 1 }, selectedWorkpieceIds); setNotice(`流程已应用到 ${selectedWorkpieceIds.length} 个工件`); } catch (error) { setNotice(error.message); } };
-  const importProcess = () => { const imported = workflowFromProcess(scene.process, sourceWorkpieceId); loadTemplate(imported, skills); setTemplateId(''); setTemplateName(`${imported.name} · ${scene.process?.workpieces?.find(item => item.id === sourceWorkpieceId)?.name || '工件'}`); setNotice(imported.nodes.length ? '已载入该工件的仿真工序，点击保存模板即可复用' : '该工件没有可复用工序'); };
+  const graph = useMemo(() => workflowDocument({ name: templateName, description, loopWorkpieces, nodes, edges }), [templateName, description, loopWorkpieces, nodes, edges]);
+  const dirty = ready && (JSON.stringify(graph) !== savedSignature || folderId !== savedFolder || !templateId && nodes.length > 0);
+  useEffect(() => {
+    if (!ready) return;
+    try { sessionStorage.setItem(`robim-workflow-draft:${scene.id}`, JSON.stringify({ ...graph, id: templateId, version: templateVersion, folderId, savedFolder, savedSignature })); } catch {}
+  }, [ready, graph, templateId, templateVersion, folderId, savedFolder, savedSignature, scene.id]);
+  useEffect(() => {
+    const warn = event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [dirty]);
+  const guard = action => { if (dirty) setPendingAction(() => action); else action(); };
+  const selectVersion = async (identity, version) => {
+    const generation = ++loadGeneration.current;
+    setBusy(true);
+    try {
+      const snapshot = await workflowApi(`/api/workflows/${identity}/versions/${version}`);
+      if (generation !== loadGeneration.current) return;
+      loadTemplate({ ...snapshot, folderId: library.workflows.find(item => item.id === identity)?.folderId });
+      setNotice(`已载入 ${snapshot.name} · v${version}`);
+    } catch (error) { setNotice(error.message); }
+    finally { if (generation === loadGeneration.current) setBusy(false); }
+  };
+  const save = async () => {
+    setBusy(true);
+    try {
+      const saved = await workflowApi(templateId ? `/api/workflows/${templateId}` : '/api/workflows', workflowJson(templateId ? 'PUT' : 'POST', { ...graph, folderId,
+        ...(templateId ? { expectedVersion: library.workflows.find(item => item.id === templateId)?.version, basedOnVersion: templateVersion } : {}) }));
+      loadTemplate(saved); await refreshLibrary(); setNotice(`已保存流程 ${saved.name} · v${saved.version}`); return saved;
+    } catch (error) { setNotice(error.message); setErrorDialog(error.message); return null; }
+    finally { setBusy(false); }
+  };
+  const openDispatch = async () => {
+    if (dirty || !templateId || !templateVersion) return;
+    setBusy(true);
+    try { const snapshot = await workflowApi(`/api/workflows/${templateId}/versions/${templateVersion}`); setTargetDialog({ mode: 'dispatch', workflow: snapshot }); }
+    catch (error) { setNotice(error.message); }
+    finally { setBusy(false); }
+  };
+  const importProcess = target => {
+    const imported = workflowFromProcess(target.scene.process, target.workpieceIds[0]);
+    if (!imported.nodes.length) throw new Error('该工件没有可复用工序');
+    loadTemplate({ ...imported, id: '', version: null, name: `${imported.name} · ${target.scene.process.workpieces.find(item => item.id === target.workpieceIds[0])?.name || '工件'}`.slice(0, 100), folderId });
+    setNotice('已从仿真载入新流程草稿，请保存流程版本'); setLibraryTab('workflows');
+  };
 
   return <div className="workflow-builder">
-    <aside className="workflow-library"><div className="workflow-heading"><div><strong>组件库</strong><small>SKILL PALETTE</small></div><span>{skills.length} 组件</span></div><div className="workflow-library-list">{skills.map(skill => { const Icon = skill.icon || Settings2; return <button key={skill.type} type="button" className="workflow-library-item" draggable onDragStart={event => event.dataTransfer.setData('workflow-skill', skill.type)} onClick={() => addSkill(skill)}><Icon size={17} /><span><strong>{skill.label}</strong><small>{skill.description}</small></span><ChevronDown size={14} /></button>; })}</div><div className="workflow-library-note"><strong>扩展组件</strong><p>将 Python 技能放入 <code>server/skills</code>，服务重启后会出现在这里。</p></div></aside>
-    <section className="workflow-canvas"><div className="workflow-toolbar"><div><label>流程名称<input value={templateName} onChange={event => setTemplateName(event.target.value)} /></label><select value={templateId} aria-label="选择流程模板" onChange={event => { const template = templates.find(item => item.id === event.target.value); if (template) loadTemplate(template); else newTemplate(); }}><option value="">新建流程</option>{templates.map(template => <option value={template.id} key={template.id}>{template.name} · v{template.version}</option>)}</select></div><div className="workflow-toolbar-actions"><button type="button" onClick={newTemplate}>新建</button><select aria-label="从仿真载入的工件" value={sourceWorkpieceId} onChange={event => setSourceWorkpieceId(event.target.value)}>{(scene.process?.workpieces || []).map(item => <option key={item.id} value={item.id}>{item.name || item.id}</option>)}</select><button type="button" onClick={importProcess} disabled={!sourceWorkpieceId}>从仿真载入</button><button type="button" onClick={save}><Save size={14} />保存模板</button><button type="button" className="workflow-primary" onClick={apply}><Play size={14} />应用到仿真</button></div></div><div className="workflow-targets"><strong>应用目标工件</strong><button type="button" onClick={() => setSelectedWorkpieceIds(scene.process?.workpieces?.map(item => item.id) || [])}>全选</button><button type="button" onClick={() => setSelectedWorkpieceIds([])}>清空</button>{(scene.process?.workpieces || []).map(item => <label key={item.id}><input type="checkbox" checked={selectedWorkpieceIds.includes(item.id)} onChange={event => setSelectedWorkpieceIds(current => event.target.checked ? [...current, item.id] : current.filter(id => id !== item.id))} />{item.name || item.id}</label>)}{!scene.process?.workpieces?.length && <span>请先在工艺仿真导入工件</span>}<label className="workflow-loop-option"><input type="checkbox" checked={loopWorkpieces} onChange={event => setLoopWorkpieces(event.target.checked)} />逐件循环执行</label></div><div className="workflow-canvas-area" onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); const skill = skills.find(item => item.type === event.dataTransfer.getData('workflow-skill')); if (!skill) return; const node = makeNode(skill, nodes.length); node.position = screenToFlowPosition({ x: event.clientX - 90, y: event.clientY - 30 }); setNodes(current => [...current, node]); setSelectedId(node.id); }}><ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} onNodeClick={(_, node) => setSelectedId(node.id)} fitView><Background color="#d9dee5" gap={20} /><Controls /><MiniMap nodeColor={node => node.data.type === 'decision' ? '#9a7b31' : '#d66a2c'} /></ReactFlow>{!nodes.length && <div className="workflow-empty"><Upload size={24} /><strong>从左侧拖入组件</strong><span>连接节点后即可形成可复用工艺流程</span></div>}</div></section>
+    <aside className="workflow-library">
+      <div className="workflow-library-tabs" role="tablist" aria-label="工艺配置资源"><button type="button" role="tab" aria-selected={libraryTab === 'components'} onClick={() => setLibraryTab('components')}>组件库 <small>{skills.length}</small></button><button type="button" role="tab" aria-selected={libraryTab === 'workflows'} onClick={() => setLibraryTab('workflows')}>流程库 <small>{library.workflows.length}</small></button></div>
+      <div className="workflow-components-pane" hidden={libraryTab !== 'components'}><div className="workflow-library-list">{skills.map(skill => { const Icon = skill.icon || Settings2; return <button key={skill.type} type="button" className="workflow-library-item" draggable={!busy} disabled={busy || !ready} onDragStart={event => event.dataTransfer.setData('workflow-skill', skill.type)} onClick={() => addSkill(skill)}><Icon size={17} /><span><strong>{skill.label}</strong><small>{skill.description}</small></span><ChevronDown size={14} /></button>; })}</div><div className="workflow-library-note"><strong>组件与流程</strong><p>拖入组件并连接工艺步骤。切换到“流程库”管理分类、保存版本及下发仿真。</p><button type="button" className="workflow-open-library" onClick={() => setLibraryTab('workflows')}>进入流程库</button></div></div>
+      <div className="workflow-flows-pane" hidden={libraryTab !== 'workflows'}><WorkflowLibraryPanel library={library} templateId={templateId} version={templateVersion} folderId={folderId} name={templateName} description={description} loopWorkpieces={loopWorkpieces} dirty={dirty} busy={busy || !ready}
+        onName={setTemplateName} onDescription={setDescription} onLoop={setLoopWorkpieces} onFolder={setFolderId}
+        onLoad={(identity, version) => guard(() => selectVersion(identity, version))}
+        onNew={(destination, force) => force ? newTemplate(destination) : guard(() => newTemplate(destination))}
+        onSave={save} onDuplicate={destination => { loadTemplate({ ...graph, name: `${templateName} · 副本`.slice(0, 100), folderId: destination }); setNotice('已创建流程副本草稿，请保存'); }}
+        onImport={() => guard(() => setTargetDialog({ mode: 'import' }))} onDispatch={openDispatch}
+        onRefresh={refreshLibrary} onNotice={setNotice} /></div>
+    </aside>
+    <section className="workflow-canvas">
+      <div className="workflow-canvas-caption"><div><small>{workflowFolderPath(library.folders, folderId).join(' / ') || '流程库'}</small><strong>{templateName}</strong><span>{templateId ? `v${templateVersion}` : '草稿'}{dirty ? ' · 未保存' : ''}</span></div><small>{nodes.length} 个节点 · {edges.length} 条连线{busy ? ' · 处理中…' : ''}</small></div>
+      <div className="workflow-canvas-area" onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); if (busy) return; const skill = skills.find(item => item.type === event.dataTransfer.getData('workflow-skill')); if (!skill) return; const node = makeNode(skill, nodes.length); node.position = screenToFlowPosition({ x: event.clientX - 90, y: event.clientY - 30 }); setNodes(current => [...current, node]); setSelectedId(node.id); }}><ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange} onConnect={onConnect} onNodeClick={(_, node) => setSelectedId(node.id)} nodesDraggable={!busy} nodesConnectable={!busy} fitView><Background color="#d9dee5" gap={20} /><Controls /><MiniMap nodeColor={node => node.data.type === 'decision' ? '#9a7b31' : '#d66a2c'} /></ReactFlow>{!nodes.length && <div className="workflow-empty"><Upload size={24} /><strong>从左侧拖入组件</strong><span>连接节点后，在流程库保存并下发</span></div>}</div>
+    </section>
     <aside className="workflow-inspector"><div className="workflow-heading"><div><strong>参数面板</strong><small>NODE INSPECTOR</small></div>{selected && <span>{selected.data.type}</span>}</div>{selected ? <div className="workflow-inspector-body"><label>节点名称<input value={selected.data.name || ''} onChange={event => updateSelected({ name: event.target.value })} /></label><p>{selected.data.description}</p>{selected.data.type === 'decision' && <label>依据相机节点<select value={selected.data.sourceId || ''} onChange={event => updateSelected({ sourceId: event.target.value })}><option value="">请选择</option>{nodes.filter(node => node.data.type === 'camera').map(node => <option key={node.id} value={node.id}>{node.data.name || node.data.label}</option>)}</select></label>}{selected.data.type !== 'decision' && <><label>执行机器人<select value={selected.data.robotKey || ''} onChange={event => updateSelected({ robotKey: event.target.value })}><option value="">按 TCP 类型自动匹配</option>{robots.map(robot => <option key={`${robot.instanceId}:${robot.id}`} value={`${robot.instanceId}:${robot.id}`}>{robot.label}</option>)}</select></label><label>干涉区 / 资源锁<input value={selected.data.zone || ''} placeholder="留空使用工艺默认区域" onChange={event => updateSelected({ zone: event.target.value })} /></label></>}{(skills.find(skill => skill.type === selected.data.type)?.parameters || []).filter(field => !(selected.data.type === 'handling' && field.key === 'destinationZoneId')).map(field => <SkillField key={field.key} field={field} value={selected.data.parameters?.[field.key]} onChange={value => updateSelected({ parameters: { ...selected.data.parameters, [field.key]: value, ...(field.key === 'handlingType' ? { destinationZoneId: '' } : {}) } })} />)}{selected.data.type === 'handling' && <label>指定终点标记<small>{handlingParameters?.destinationMode === 'specified' ? '从当前类型标记中选择' : '自动轮询时忽略'}</small><select disabled={handlingParameters?.destinationMode !== 'specified'} value={handlingParameters?.destinationZoneId || ''} onChange={event => updateSelected({ parameters: { ...selected.data.parameters, destinationZoneId: event.target.value } })}><option value="">请选择{handlingZoneType === 'placement' ? '放置区' : '下料区'}</option>{handlingZones.map(zone => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label>}{selected.data.type === 'waiting' && <div className="workflow-axis-offsets"><strong>外部轴偏移</strong>{externalAxes.length ? externalAxes.map(axis => <label key={axis.key}>{axis.label} / {axis.unit}<input type="number" value={selected.data.parameters?.externalAxisOffsets?.[axis.key] ?? selected.data.parameters?.externalAxisOffsets?.[axis.name] ?? 0} onChange={event => updateSelected({ parameters: { ...selected.data.parameters, externalAxisOffsets: { ...(selected.data.parameters?.externalAxisOffsets || {}), [axis.key]: Number(event.target.value) || 0 } } })} /></label>) : <small>请选择机器人后显示可用外部轴</small>}</div>}<button type="button" className="workflow-remove" onClick={() => { setNodes(current => current.filter(node => node.id !== selected.id)); setEdges(current => current.filter(edge => edge.source !== selected.id && edge.target !== selected.id)); setSelectedId(null); }}>删除节点</button></div> : <div className="workflow-inspector-empty"><Settings2 size={22} /><strong>选择一个节点</strong><span>在这里配置机器人能力、速度、工艺参数和分支条件。</span></div>}{notice && <div className="workflow-notice">{notice}</div>}</aside>
+    {targetDialog && <WorkflowTargetDialog {...targetDialog} scene={scene} scenes={scenes} selection={selection} onClose={() => setTargetDialog(null)} onSubmit={targetDialog.mode === 'import' ? importProcess : async target => {
+      await onDispatch(targetDialog.workflow, target);
+      setNotice(`已下发 ${targetDialog.workflow.name} · v${targetDialog.workflow.version} 到「${target.scene.name}」，共 ${target.workpieceIds.length} 个工件；请重新规划`);
+    }} />}
+    {pendingAction && <ProcessDialog title="保留当前流程修改" subtitle="切换流程前，选择如何处理未保存编辑" onClose={() => setPendingAction(null)} actions={<><ProcessButton disabled={busy} onClick={() => setPendingAction(null)}>取消</ProcessButton><ProcessButton disabled={busy} onClick={() => { const action = pendingAction; setPendingAction(null); action(); }}>放弃修改并继续</ProcessButton><ProcessButton variant="primary" disabled={busy} onClick={async () => { const saved = await save(); if (saved) { const action = pendingAction; setPendingAction(null); action(); } }}>保存后继续</ProcessButton></>}><p>「{templateName}」包含未保存修改。保存会新增流程版本，已有版本保持不变。</p></ProcessDialog>}
+    {errorDialog && <ProcessDialog title="流程操作未完成" onClose={() => setErrorDialog('')} actions={<ProcessButton onClick={() => { setErrorDialog(''); refreshLibrary().catch(error => setNotice(error.message)); }}>知道了</ProcessButton>}><p role="alert">{errorDialog}</p></ProcessDialog>}
   </div>;
 }
 

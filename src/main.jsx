@@ -19,5 +19,7 @@ import './measurement.css';
 import './process-simulation.css';
 import './process-log.css';
 import './tcp.css';
+import './process-ui.css';
+import './workflow-library.css';
 
 createRoot(document.getElementById('root')).render(<App />);
