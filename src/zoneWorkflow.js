@@ -12,7 +12,7 @@ export function createZoneWorkflow(scene, process, workpiece, taskId, assets, ce
     const operation = {
       id: crypto.randomUUID().slice(0, 8), taskId, workpieceId: workpiece.id, type, name,
       robotId: chosen?.instanceId || '', robotSystemId: chosen?.id || '', tcpToolId: matching?.tool?.id || '',
-      zone: '', dependsOn: operations.at(-1)?.id || '', safeHeightMm: 100, bevelAngleDeg: 45,
+      zone: '', dependsOn: operations.at(-1)?.id || '', safeHeightMm: 100,
       ...(type === 'cutting' ? defaultCuttingPoseLimits : { flangeTiltLimitDeg: defaultHandlingFlangeTiltDeg }),
       pointSpeedMmS: type === 'cutting' ? 30 : 200, travelSpeedMmS: type === 'cutting' ? 150 : 400,
       ...processSettings(process, type), pointSpeeds: {},

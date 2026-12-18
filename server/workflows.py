@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import re
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -12,39 +13,72 @@ BUILTIN_SKILLS = [
         {'key': 'safeHeightMm', 'label': '安全高度', 'unit': 'mm', 'default': 100, 'min': 1},
         {'key': 'pointSpeedMmS', 'label': '工艺速度', 'unit': 'mm/s', 'default': 200, 'min': .1},
         {'key': 'travelSpeedMmS', 'label': '过渡速度', 'unit': 'mm/s', 'default': 400, 'min': .1},
-        {'key': 'tcpToleranceDeg', 'label': 'TCP 与法兰夹角上限', 'unit': '°', 'default': 10, 'min': 0, 'max': 180},
-        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标方向最大偏角', 'unit': '°', 'default': 20, 'min': 0, 'max': 180},
+        {'key': 'flangeReferenceAngleDeg', 'label': '法兰 +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标夹角允许偏差', 'unit': '°', 'default': 20, 'min': 0, 'max': 360},
+        {'key': 'tcpReferenceAngleDeg', 'label': 'TCP +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'tcpTiltLimitDeg', 'label': 'TCP 目标夹角允许偏差', 'unit': '°', 'default': 10, 'min': 0, 'max': 360},
         {'key': 'useExternalAxes', 'label': '启用外部轴', 'unit': '', 'default': False}]},
-    {'type': 'cutting', 'label': '切割', 'description': '沿轮廓切割', 'parameters': [
+    {'type': 'cutting', 'label': '切割', 'description': '按图纸坡口工艺刀路切割', 'parameters': [
+        {'key': 'includeContourDemo', 'label': '走轮廓边演示路径', 'type': 'checkbox', 'default': True},
         {'key': 'safeHeightMm', 'label': '安全高度', 'unit': 'mm', 'default': 100, 'min': 1},
         {'key': 'pointSpeedMmS', 'label': '切割速度', 'unit': 'mm/s', 'default': 30, 'min': .1},
         {'key': 'travelSpeedMmS', 'label': '过渡速度', 'unit': 'mm/s', 'default': 150, 'min': .1},
-        {'key': 'bevelAngleDeg', 'label': '坡口角度', 'unit': '°', 'default': 45, 'min': 1, 'max': 89},
-        {'key': 'tcpToleranceDeg', 'label': 'TCP 目标姿态允许误差', 'unit': '°', 'default': 20, 'min': 1, 'max': 90},
-        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标方向最大偏角', 'unit': '°', 'default': 70, 'min': 0, 'max': 180},
+        {'key': 'cutHeightMm', 'label': '切割高度', 'unit': 'mm', 'default': 10, 'min': .1, 'max': 100},
+        {'key': 'transitionLengthMm', 'label': '转角过渡距离', 'unit': 'mm', 'default': 20, 'min': .1},
+        {'key': 'maxAngularSpeedDegS', 'label': '工艺调姿速度上限', 'unit': '°/s', 'default': 20, 'min': .1},
+        {'key': 'tcpToleranceDeg', 'label': 'TCP 工艺目标姿态允许误差', 'unit': '°', 'default': 20, 'min': 1, 'max': 90},
+        {'key': 'flangeReferenceAngleDeg', 'label': '法兰 +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标夹角允许偏差', 'unit': '°', 'default': 70, 'min': 0, 'max': 360},
+        {'key': 'tcpReferenceAngleDeg', 'label': 'TCP +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'tcpTiltLimitDeg', 'label': 'TCP 目标夹角允许偏差', 'unit': '°', 'default': 20, 'min': 0, 'max': 360},
         {'key': 'useExternalAxes', 'label': '启用外部轴', 'unit': '', 'default': False}]},
     {'type': 'camera', 'label': '虚拟相机', 'description': '拍照与点云采集', 'parameters': [
-        {'key': 'pointSpeedMmS', 'label': '移动速度', 'unit': 'mm/s', 'default': 200, 'min': .1}]},
+        {'key': 'pointSpeedMmS', 'label': '移动速度', 'unit': 'mm/s', 'default': 200, 'min': .1},
+        {'key': 'photoMs', 'label': '拍照时间', 'unit': 'ms', 'default': 500, 'min': 1},
+        {'key': 'computeMs', 'label': '计算等待', 'unit': 'ms', 'default': 1000, 'min': 1},
+        {'key': 'tcpToleranceDeg', 'label': '成像方向允许误差', 'unit': '°', 'default': 45, 'min': 0, 'max': 180},
+        {'key': 'flangeReferenceAngleDeg', 'label': '法兰 +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标夹角允许偏差', 'unit': '°', 'default': 360, 'min': 0, 'max': 360},
+        {'key': 'tcpReferenceAngleDeg', 'label': 'TCP +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'tcpTiltLimitDeg', 'label': 'TCP 目标夹角允许偏差', 'unit': '°', 'default': 45, 'min': 0, 'max': 360}]},
     {'type': 'waiting', 'label': '等待点', 'description': 'TCP 抬升至等待位置并可偏移外部轴', 'parameters': [
         {'key': 'useExternalAxes', 'label': '启用外部轴', 'unit': '', 'default': True},
         {'key': 'tcpOffsetMm', 'label': 'TCP 偏移 XYZ', 'unit': 'mm', 'default': [0, 0, 800]},
         {'key': 'externalAxisOffsets', 'label': '外部轴偏移', 'unit': '', 'default': {}}]},
     {'type': 'home', 'label': '回 HOME', 'description': '机器人沿避障轨迹返回场景 HOME 轴值', 'parameters': [
         {'key': 'useExternalAxes', 'label': '外部轴一起回 HOME', 'unit': '', 'default': False},
-        {'key': 'travelSpeedMmS', 'label': '回位速度', 'unit': 'mm/s', 'default': 400, 'min': .1}]},
+        {'key': 'travelSpeedMmS', 'label': '回位速度', 'unit': 'mm/s', 'default': 400, 'min': .1},
+        {'key': 'flangeReferenceAngleDeg', 'label': '法兰 +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'flangeTiltLimitDeg', 'label': '法兰目标夹角允许偏差', 'unit': '°', 'default': 20, 'min': 0, 'max': 360},
+        {'key': 'tcpReferenceAngleDeg', 'label': 'TCP +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
+        {'key': 'tcpTiltLimitDeg', 'label': 'TCP 目标夹角允许偏差', 'unit': '°', 'default': 10, 'min': 0, 'max': 360}]},
 ]
 
 
-def skills(plugin_root=None):
+RUNTIME_TYPE_PATTERN = re.compile(r'^[a-z][a-z0-9_-]{0,31}$')
+
+
+def skills(plugin_root=None, extra=None):
     result = copy.deepcopy(BUILTIN_SKILLS)
+    known_types = {item['type'] for item in result}
+    for definition in extra or []:
+        if definition.get('type') and definition['type'] not in known_types:
+            result.append(copy.deepcopy(definition))
+            known_types.add(definition['type'])
     if plugin_root:
         for path in Path(plugin_root).glob('*.py'):
             spec = importlib.util.spec_from_file_location(f'workflow_skill_{path.stem}', path)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             definition = getattr(module, 'SKILL', None)
-            if definition and definition.get('type') not in {item['type'] for item in result} and definition.get('runtimeType') in {item['type'] for item in BUILTIN_SKILLS}:
-                result.append(definition)
+            if not definition:
+                continue
+            skill_type = definition.get('type')
+            runtime_type = definition.get('runtimeType') or skill_type
+            if skill_type and skill_type not in known_types and runtime_type != 'decision' and RUNTIME_TYPE_PATTERN.match(str(runtime_type)):
+                normalized = {**definition, 'runtimeType': runtime_type}
+                result.append(normalized)
+                known_types.add(skill_type)
     return result
 
 

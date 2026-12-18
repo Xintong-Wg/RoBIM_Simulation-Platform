@@ -12,7 +12,8 @@ test('report separates scene, reachability, planning and collision coverage', ()
   assert.ok(entries.some(entry => entry.section === '可达性验证' && entry.level === 'success' && entry.message.includes('2 mm')));
   assert.ok(entries.some(entry => entry.section === '路径规划' && entry.message.includes('6 组关节位姿')));
   assert.ok(entries.some(entry => entry.section === '碰撞与干涉' && entry.level === 'warning' && entry.message.includes('包围盒重叠候选')));
-  assert.ok(entries.some(entry => entry.message.includes('非相邻连杆自碰撞已用三角网格确认')));
+  assert.ok(entries.some(entry => entry.message.includes('三角网格检测非相邻连杆及场景障碍碰撞')));
+  assert.ok(entries.some(entry => entry.message.includes('候选不等于已确认碰撞')));
 });
 
 test('report marks failed checks as incomplete rather than safe', () => {

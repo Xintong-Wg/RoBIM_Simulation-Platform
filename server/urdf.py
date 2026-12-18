@@ -4,6 +4,7 @@ import shutil
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import unquote
+from server.handling_gantry import HANDLING_GANTRY_ID, handling_gantry_urdf
 
 
 RAIL_ID = 'parametric-elevated-rail'
@@ -258,7 +259,7 @@ def _rotate_rpy(first, second):
     return [math.atan2(2*(w*x + y*z), 1-2*(x*x+y*y)), math.asin(max(-1, min(1, 2*(w*y-z*x)))), math.atan2(2*(w*z+x*y), 1-2*(y*y+z*z))]
 
 
-def export_scene(scene, assets, resource_root, export_root):
+def export_scene(scene, assets, resource_root, export_root, root_links_by_instance=None):
     robot = ET.Element('robot', name='scene_export')
     ET.SubElement(robot, 'link', name='world')
     by_asset = {asset['id']: asset for asset in assets}
@@ -293,6 +294,8 @@ def export_scene(scene, assets, resource_root, export_root):
             source = parse_robot(rail_urdf(instance.get('parameters')))
         elif asset['id'] == GANTRY_ID:
             source = parse_robot(gantry_urdf(instance.get('parameters')))
+        elif asset['id'] == HANDLING_GANTRY_ID:
+            source = parse_robot(handling_gantry_urdf(instance.get('parameters')))
         elif asset.get('urdf'):
             source = parse_robot(read_urdf_file(resource_root / 'assets' / asset['id'] / asset['urdf']))
         else:
@@ -318,6 +321,23 @@ def export_scene(scene, assets, resource_root, export_root):
                     removed.add(child.get('link'))
                     changed = True
         remaining_links = [link for link in links if link.get('name') not in removed]
+        selected_root = (root_links_by_instance or {}).get(instance['id'])
+        if selected_root:
+            retained = {selected_root}
+            if selected_root not in {link.get('name') for link in remaining_links}:
+                raise ValueError('所选部件不存在或已删除')
+            pending = [selected_root]
+            while pending:
+                current = pending.pop()
+                for joint in joints:
+                    parent, child = joint.find('parent'), joint.find('child')
+                    if parent is not None and child is not None and parent.get('link') == current:
+                        name = child.get('link')
+                        if name not in retained and name not in removed:
+                            retained.add(name)
+                            pending.append(name)
+            removed.update(link.get('name') for link in remaining_links if link.get('name') not in retained)
+            remaining_links = [link for link in remaining_links if link.get('name') in retained]
         remaining_joints = [joint for joint in joints if all(element is None or element.get('link') not in removed for element in (joint.find('parent'), joint.find('child')))]
         child_names = {joint.find('child').get('link') for joint in remaining_joints if joint.find('child') is not None}
         root_links = [link.get('name') for link in remaining_links if link.get('name') not in child_names]

@@ -7,7 +7,7 @@ const rayDirection = new THREE.Vector3(0.641, 0.503, 0.579).normalize();
 function collisionTree(geometry) {
   let tree = collisionTrees.get(geometry);
   if (!tree) {
-    tree = new MeshBVH(geometry, { indirect: true });
+    tree = geometry.boundsTree || new MeshBVH(geometry, { indirect: true });
     collisionTrees.set(geometry, tree);
   }
   return tree;
@@ -25,6 +25,7 @@ function containsSurfacePoint(mesh, other, tree) {
 }
 
 export function meshesIntersect(first, second) {
+  if (first.geometry.getAttribute('position').count < second.geometry.getAttribute('position').count) return meshesIntersect(second, first);
   const firstTree = collisionTree(first.geometry);
   const relative = first.matrixWorld.clone().invert().multiply(second.matrixWorld);
   if (firstTree.intersectsGeometry(second.geometry, relative)) return true;

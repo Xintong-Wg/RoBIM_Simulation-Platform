@@ -8,6 +8,7 @@ import JSZip from 'jszip';
 import { ensureRobotBaseSnap, exportScene, normalizeUrdfSource, readJoints, readLinks, readUrdfSystems, replaceStepReferences, safeName } from './urdf.js';
 import { RAIL_ASSET_ID, railJoints, railSnapPoints } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, GANTRY_MESHES, gantryJoints, gantrySnapPoints } from '../parametricGantry.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryAsset } from '../parametricHandlingGantry.js';
 import { MARKER_ASSET_ID, markerAsset } from '../markerZone.js';
 import { assetGroups, defaultAssetGroup } from '../assetGroups.js';
 
@@ -174,6 +175,7 @@ if (process.env.SCENE_SKIP_SEED !== '1') {
   seedAbb6740();
   seedParametricRail();
   seedParametricGantry();
+  if (!isDeletedAsset(HANDLING_GANTRY_ASSET_ID) && !readCatalog().some(asset => asset.id === HANDLING_GANTRY_ASSET_ID)) saveCatalog([...readCatalog(), handlingGantryAsset()]);
 }
 const catalog = readCatalog();
 let catalogChanged = false;

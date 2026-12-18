@@ -52,8 +52,10 @@ export function buildProcessReport(scene, assets, reachability, interference) {
       const section = /规划|路径|HOME/.test(result.error) ? '路径规划' : '可达性验证';
       entries.push(operation ? operationErrorEntry(process, operation, result.error, section) : { section, level: 'error', message: `${label}：${result.error}` });
     }
-    else entries.push({ section: '可达性验证', level: 'success', ...context, message: result.fixedCamera ? `${label}：To-hand 固定相机使用场景位姿，无机器人逆解。` : `${label}：${result.pointCount} 个点位通过 TCP「${result.tcpToolName || '法兰'}」逆解；工艺点误差阈值 2 mm，过渡点 30 mm；包含 ${result.axisCount} 个运动轴${Number.isFinite(result.maxTiltDeg) ? `，法兰面正方向相对世界 ${result.flangeTargetZSign === 1 ? '+Z' : '-Z'} 的最大偏差 ${result.maxTiltDeg.toFixed(1)}°` : ''}。` });
-    if (!result.error && !result.fixedCamera) entries.push({ section: '路径规划', level: 'success', ...context, message: `${label}：生成 ${result.pointCount} 组关节位姿，过渡段已采样检查本体碰撞与法兰角度。` });
+    else entries.push({ section: '可达性验证', level: 'success', ...context, message: result.fixedCamera ? `${label}：To-hand 固定相机使用场景位姿，无机器人逆解。` : `${label}：${result.pointCount} 个点位通过 TCP「${result.tcpToolName || '法兰'}」逆解；工艺点误差阈值 2 mm，过渡点 30 mm；包含 ${result.axisCount} 个运动轴${Number.isFinite(result.maxTiltDeg) ? `，法兰与世界 −Z 目标夹角 ${result.flangeOrientation?.angleDeg ?? 0}°，最大偏差 ${result.maxTiltDeg.toFixed(1)}°（限值 ${result.flangeOrientation?.toleranceDeg ?? 180}°）；TCP 目标夹角 ${result.tcpOrientation?.angleDeg ?? 0}°（限值 ${result.tcpOrientation?.toleranceDeg ?? 180}°）` : ''}。` });
+    if (!result.error && !result.fixedCamera) entries.push({ section: '路径规划', level: result.ignorePlanningCollisions ? 'warning' : 'success', ...context, message: result.ignorePlanningCollisions
+      ? `${label}：已生成 ${result.pointCount} 组仅供仿真的关节位姿，规划时屏蔽了干涉和最小避障距离。`
+      : `${label}：生成 ${result.pointCount} 组关节位姿，过渡段与回 HOME 已采样检查本体碰撞、法兰和 TCP 基准朝向。` });
     if (result.cameraResult) entries.push({ section: '虚拟相机', level: result.cameraResult.pointCount ? 'success' : 'warning', ...context, message: `${label}：视锥与 ROI 内 ${result.cameraResult.sources?.length || 0} 个可见网格表面采样 ${result.cameraResult.pointCount} 个点云点（${result.cameraResult.width} × ${result.cameraResult.height} 条射线）。` });
   }
   if (!reachability.length && process.operations.length) entries.push({ section: '可达性验证', level: 'warning', message: '没有完成逆解验证；请检查工序机器人和点位配置。' });
@@ -63,6 +65,6 @@ export function buildProcessReport(scene, assets, reachability, interference) {
   else if (!interference.checkedSamples) entries.push({ section: '碰撞与干涉', level: 'warning', message: '没有可采样的关节轨迹，干涉检查未执行。' });
   else if (interference.candidates.length) entries.push({ section: '碰撞与干涉', level: 'warning', message: `在 ${interference.checkedSamples} 个轨迹采样姿态发现${interference.candidates.length >= 20 ? '至少' : ''} ${interference.candidates.length} 组定向包围盒重叠候选：${interference.candidates.slice(0, 3).join('；')}${interference.candidates.length > 3 ? '；…' : ''}。需进一步做精确网格检测。` });
   else entries.push({ section: '碰撞与干涉', level: 'success', message: `${interference.checkedSamples} 个采样姿态未发现机器人本体与场景的定向包围盒交叠。` });
-  entries.push({ section: '碰撞与干涉', level: 'info', message: '非相邻连杆自碰撞已用三角网格确认；场景障碍仍以包围盒筛查。目标工件的预期接触及采样间隔内的连续运动尚未检测。' });
+  entries.push({ section: '碰撞与干涉', level: 'info', message: '关闭干涉屏蔽时，规划器在采样姿态用三角网格检测非相邻连杆及场景障碍碰撞；本报告另列包围盒重叠候选，候选不等于已确认碰撞。目标工件的预期接触及采样间隔内的连续运动尚未检测。' });
   return entries;
 }

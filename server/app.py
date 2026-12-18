@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import zipfile
@@ -20,7 +21,15 @@ from server.urdf import (GANTRY_ID, GANTRY_MESHES, MARKER_ID, RAIL_ID, ensure_ro
                          export_scene, gantry_joints, parse_robot, rail_joints, read_joints, read_links,
                          read_urdf_file, read_urdf_systems, replace_step_references, safe_name)
 from server.workflows import skills, validate_workflow
+from server.packages import (MANIFEST_NAME, check_compatibility, list_packages,
+                             process_package_skills, safe_relative_path, validate_manifest,
+                             verify_package_files)
+from server.test_parts import build_test_parts_document
 from server.workflow_library import WorkflowLibrary
+from server.resource_install import install_resources
+from server.postprocessors import generate_fanuc_program, post_archive, send_fanuc_program
+from server.scene_assets import extract_scene_asset
+from server.handling_gantry import handling_gantry_asset
 
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -30,7 +39,8 @@ SCENES_ROOT = RESOURCE_ROOT / 'scenes'
 EXPORTS_ROOT = RESOURCE_ROOT / 'exports'
 UPLOADS_ROOT = RESOURCE_ROOT / '.uploads'
 WORKFLOWS_ROOT = RESOURCE_ROOT / 'workflows'
-SKILLS_ROOT = APP_ROOT / 'server' / 'skills'
+PACKAGES_ROOT = RESOURCE_ROOT / 'packages'
+SKILLS_ROOT = APP_ROOT / 'skills'
 CATALOG_PATH = RESOURCE_ROOT / 'assets.json'
 GROUPS_PATH = RESOURCE_ROOT / 'asset-groups.json'
 DELETED_PATH = RESOURCE_ROOT / 'deleted-assets.json'
@@ -40,14 +50,48 @@ GROUP_IDS = {'arms', 'scene', 'tools'}
 MARKER_ASSET = {'id': MARKER_ID, 'name': '标记组件', 'kind': 'marker-zone', 'files': [], 'links': ['body'],
                 'metadata': {'defaultColor': '#e99754', 'states': {'idle': '#e99754'}}}
 
-for folder in (ASSETS_ROOT, SCENES_ROOT, EXPORTS_ROOT, UPLOADS_ROOT, WORKFLOWS_ROOT, SKILLS_ROOT):
+for folder in (ASSETS_ROOT, SCENES_ROOT, EXPORTS_ROOT, UPLOADS_ROOT, WORKFLOWS_ROOT, PACKAGES_ROOT, SKILLS_ROOT):
     folder.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title='RoBIM Scene Builder API')
 
 
+@app.post('/api/cutting/import-dxf')
+async def import_cutting_drawing(file: UploadFile = File(...), thicknessMm: float = Form(10), process: str = Form('火焰')):
+    if not (file.filename or '').lower().endswith('.dxf'):
+        raise HTTPException(400, '请选择 DXF 图纸')
+    if not 0 < thicknessMm <= 1000 or process not in ('火焰', '等离子'):
+        raise HTTPException(400, '板厚或切割工艺无效')
+    data = await file.read(20 * 1024 * 1024 + 1)
+    if not data or len(data) > 20 * 1024 * 1024:
+        raise HTTPException(400, 'DXF 不能为空且不得超过 20 MB')
+    try:
+        try:
+            from robim_cutting import read_drawing_bytes
+        except ModuleNotFoundError as error:
+            if error.name != 'robim_cutting':
+                raise
+            from cutting_library.bevel_cutting import read_drawing_bytes
+        result = await asyncio.to_thread(read_drawing_bytes, data, file.filename, default_thickness=thicknessMm, process=process)
+        if not result['cases']:
+            raise ValueError('工艺库未识别到闭合零件')
+        if sum(len(c['points']) for part in result['cases'] for c in part['contours']) > 20000:
+            raise ValueError('DXF 超过 2 万个轮廓点，请先简化图纸')
+        return result
+    except ImportError as error:
+        raise HTTPException(503, '切割工艺库依赖未安装，请安装 server/requirements.txt 和 cutting_library 包') from error
+    except Exception as error:
+        raise HTTPException(400, f'工艺库解析失败：{error}') from error
+
+
 def read_json(path, fallback):
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else fallback
+    if not path.exists():
+        return fallback
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (json.JSONDecodeError, OSError) as error:
+        print(f'无法读取 JSON 文件 {path}: {error}', file=sys.stderr)
+        return fallback
 
 
 def write_json(path, value):
@@ -78,7 +122,14 @@ def save_catalog(assets):
 
 
 def scenes():
-    return [read_json(path, {}) for path in SCENES_ROOT.glob('*.json')]
+    result = []
+    for path in SCENES_ROOT.glob('*.json'):
+        try:
+            result.append(read_json(path, {}))
+        except (json.JSONDecodeError, OSError) as error:
+            # A damaged or partially-written scene must not prevent the platform from booting.
+            print(f'跳过无法读取的场景文件 {path.name}: {error}', file=sys.stderr)
+    return result
 
 
 def scene_path(scene_id):
@@ -196,6 +247,7 @@ def seed_assets():
              {'id': f'base-{index}-top', 'name': f'底座 {index} 顶部中心', 'link': f'base_{index}',
               'position': [0, 0, .2], 'rotation': [0, 0, 0]} for index in range(1, 2)]}})
     gantry_source = Path('D:/大界/project/【坡口切割】招商/场景搭建/龙门/web_urdf_龙门')
+    add(handling_gantry_asset())
     if all((gantry_source / mesh).exists() for mesh in GANTRY_MESHES.values()) and GANTRY_ID not in deleted and GANTRY_ID not in existing:
         destination = ASSETS_ROOT / GANTRY_ID
         destination.mkdir(exist_ok=True)
@@ -236,15 +288,83 @@ async def http_error_handler(_request, error):
     return JSONResponse(status_code=error.status_code, content={'error': error.detail})
 
 
+@app.get('/api/health')
+def health():
+    return {'ready': True}
+
+
 @app.get('/api/bootstrap')
 def bootstrap():
-    return {'assets': catalog(), 'scenes': scenes(), 'libraryPath': str(RESOURCE_ROOT), 'assetPath': str(ASSETS_ROOT),
-            'projectPath': str(SCENES_ROOT), 'snapPickTolerancePx': SNAP_TOLERANCE, 'backend': 'python'}
+    return JSONResponse({
+        'assets': catalog(), 'scenes': scenes(), 'skills': skills(SKILLS_ROOT, extra=process_package_skills(PACKAGES_ROOT)), 'libraryPath': str(RESOURCE_ROOT), 'assetPath': str(ASSETS_ROOT),
+        'projectPath': str(SCENES_ROOT), 'snapPickTolerancePx': SNAP_TOLERANCE, 'backend': 'python',
+    })
 
 
 @app.get('/api/workflow-skills')
 def workflow_skills():
-    return skills(SKILLS_ROOT)
+    return skills(SKILLS_ROOT, extra=process_package_skills(PACKAGES_ROOT))
+
+
+@app.get('/api/packages')
+def get_packages():
+    return list_packages(PACKAGES_ROOT)
+
+
+@app.post('/api/packages/install', status_code=201)
+async def install_resource_package(file: UploadFile = File(None), sourceDir: str = Form(''), overwrite: bool = Form(False)):
+    if file is not None and file.filename:
+        if not file.filename.lower().endswith('.zip'):
+            raise HTTPException(400, '仅支持包含 robim-package.json 的 .zip 包')
+        data = await file.read(512 * 1024 * 1024 + 1)
+        if len(data) > 512 * 1024 * 1024:
+            raise HTTPException(400, '资源包不能超过 512 MB')
+        with tempfile.NamedTemporaryFile(suffix='.zip', delete=False) as stream:
+            stream.write(data)
+            temporary_path = Path(stream.name)
+        try:
+            return install_resources(temporary_path, RESOURCE_ROOT, overwrite=overwrite, plugin_root=SKILLS_ROOT)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    if not sourceDir.strip():
+        raise HTTPException(400, '请上传 .zip 包或提供 sourceDir')
+    return install_resources(sourceDir.strip(), RESOURCE_ROOT, overwrite=overwrite, plugin_root=SKILLS_ROOT)
+
+
+@app.get('/api/packages/{kind}/{package_id}/module')
+def package_module(kind: str, package_id: str):
+    folder = PACKAGES_ROOT / kind / package_id
+    manifest_path = folder / MANIFEST_NAME
+    if not manifest_path.is_file():
+        raise HTTPException(404, '资源包未安装')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8-sig'))
+    validate_manifest(manifest)
+    compatibility = check_compatibility(manifest)
+    if compatibility['status'] != 'compatible':
+        raise HTTPException(409, '；'.join(compatibility['reasons']))
+    verify_package_files(folder, manifest)
+    entry = folder / safe_relative_path(manifest.get('entry') or 'path.mjs')
+    if not entry.is_file():
+        raise HTTPException(404, '包入口文件不存在')
+    return FileResponse(entry, media_type='text/javascript; charset=utf-8')
+
+
+@app.delete('/api/packages/{kind}/{package_id}', status_code=204)
+def remove_resource_package(kind: str, package_id: str):
+    if kind not in ('process-package', 'device-asset', 'scene-package'):
+        raise HTTPException(400, '不支持删除该包类型')
+    folder = PACKAGES_ROOT / kind / package_id
+    if not (folder / MANIFEST_NAME).is_file():
+        raise HTTPException(404, '资源包未安装')
+    manifest = json.loads((folder / MANIFEST_NAME).read_text(encoding='utf-8-sig'))
+    runtime_type = manifest.get('runtimeType')
+    if runtime_type and any(
+        node.get('data', {}).get('type') == runtime_type
+        for scene in scenes() for workflow in [scene.get('process', {}).get('workflow') or {}, *(scene.get('process', {}).get('workflowsByWorkpiece') or {}).values()]
+        for node in workflow.get('nodes', [])
+    ):
+        raise HTTPException(409, '该工艺包仍被场景流程引用，无法删除')
+    shutil.rmtree(folder)
 
 
 @app.get('/api/workflows')
@@ -294,13 +414,13 @@ def move_workflow(template_id: str, body: dict):
 
 @app.post('/api/workflows', status_code=201)
 def create_workflow(workflow: dict):
-    validate_workflow(workflow, skills(SKILLS_ROOT))
+    validate_workflow(workflow, skills(SKILLS_ROOT, extra=process_package_skills(PACKAGES_ROOT)))
     return WorkflowLibrary(WORKFLOWS_ROOT).save(workflow)
 
 
 @app.put('/api/workflows/{template_id}')
 def save_workflow(template_id: str, workflow: dict):
-    validate_workflow(workflow, skills(SKILLS_ROOT))
+    validate_workflow(workflow, skills(SKILLS_ROOT, extra=process_package_skills(PACKAGES_ROOT)))
     return WorkflowLibrary(WORKFLOWS_ROOT).save(workflow, template_id)
 
 
@@ -362,6 +482,21 @@ async def create_asset(files: list[UploadFile] = File(...), name: str = Form('')
         asset['group'] = default_group(asset)
         save_catalog(catalog() + [asset])
         return asset
+    except Exception:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+
+
+@app.post('/api/assets/extract', status_code=201)
+def extract_asset(payload: dict):
+    asset_id = 'asset-' + uuid.uuid4().hex[:8]
+    destination = ASSETS_ROOT / asset_id
+    destination.mkdir()
+    try:
+        result = extract_scene_asset(payload, catalog(), RESOURCE_ROOT, destination, asset_id)
+        result['asset']['group'] = default_group(result['asset'])
+        save_catalog(catalog() + [result['asset']])
+        return result
     except Exception:
         shutil.rmtree(destination, ignore_errors=True)
         raise
@@ -445,8 +580,46 @@ def save_scene(scene_id: str, scene: dict):
     if not scene['name'] or len(scene['name']) > 100 or len(scene['description']) > 1000:
         raise ValueError('项目名称或描述长度无效')
     scene['updatedAt'] = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-    write_json(scene_path(scene_id), scene)
-    return scene
+    response = JSONResponse(scene)
+    target = scene_path(scene_id)
+    temporary = target.with_suffix(f'.{uuid.uuid4().hex}.tmp')
+    try:
+        temporary.write_bytes(response.body)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return response
+
+
+@app.get('/api/scenes/{scene_id}/test-parts/export')
+def export_test_parts(scene_id: str, format: str = 'zip', workpieceId: str = ''):
+    scene = read_json(scene_path(scene_id), {})
+    if not scene:
+        raise HTTPException(404, '场景不存在')
+    document = build_test_parts_document(RESOURCE_ROOT, scene, catalog())
+    if workpieceId:
+        selected = [part for part in document['workpieces'] if part['id'] == workpieceId]
+        if not selected:
+            raise HTTPException(404, '工件不存在')
+        used_assets = {part['meshAssetId'] for part in selected if part.get('meshAssetId')}
+        document['workpieces'] = selected
+        document['meshAssets'] = [mesh for mesh in document['meshAssets'] if mesh['assetId'] in used_assets]
+    payload = json.dumps(document, ensure_ascii=False, indent=2) + '\n'
+    stem = f'robim-workpiece-{workpieceId}' if workpieceId else 'robim-test-parts'
+    if format == 'json':
+        target = UPLOADS_ROOT / f'{uuid.uuid4().hex}.json'
+        target.write_text(payload, encoding='utf-8')
+        return FileResponse(target, filename=f'{stem}.json', media_type='application/json',
+                            background=BackgroundTask(target.unlink, missing_ok=True))
+    archive_path = UPLOADS_ROOT / f'{uuid.uuid4().hex}.zip'
+    with zipfile.ZipFile(archive_path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f'{stem}.json', payload)
+        for mesh in document['meshAssets']:
+            source = ASSETS_ROOT / mesh['assetId'] / mesh['file'].split('/')[-1]
+            if source.is_file():
+                archive.write(source, mesh['file'])
+    return FileResponse(archive_path, filename=f'{stem}.zip', media_type='application/zip',
+                        background=BackgroundTask(archive_path.unlink, missing_ok=True))
 
 
 @app.delete('/api/scenes/{scene_id}', status_code=204)
@@ -488,6 +661,22 @@ def download_export(name: str):
     return FileResponse(target, filename=target.name)
 
 
+@app.post('/api/postprocessors/fanuc')
+def create_fanuc_post(payload: dict):
+    return generate_fanuc_program(payload, EXPORTS_ROOT)
+
+
+@app.get('/api/postprocessors/{export_id}/download')
+def download_fanuc_post(export_id: str):
+    archive = post_archive(EXPORTS_ROOT, export_id)
+    return FileResponse(archive, filename=archive.name)
+
+
+@app.post('/api/postprocessors/{export_id}/send')
+def send_fanuc_post(export_id: str, settings: dict):
+    return send_fanuc_program(EXPORTS_ROOT, export_id, settings)
+
+
 DIST_ROOT = APP_ROOT / 'dist'
 if DIST_ROOT.exists():
     app.mount('/assets', StaticFiles(directory=DIST_ROOT / 'assets'), name='static-assets')
@@ -507,3 +696,7 @@ def frontend(path: str):
 
 
 seed_assets()
+
+
+
+

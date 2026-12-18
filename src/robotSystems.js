@@ -1,5 +1,7 @@
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters } from '../parametricGantry.js';
 import { RAIL_ASSET_ID, railJoints, railParameters } from '../parametricRail.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryJoints } from '../parametricHandlingGantry.js';
+import { getProcessStrategy } from './processStrategyRegistry.js';
 
 export function sceneRobotSystems(instances, assets) {
   const byAsset = new Map(assets.map(asset => [asset.id, asset]));
@@ -9,7 +11,7 @@ export function sceneRobotSystems(instances, assets) {
     if (systems.length) return systems.filter(system => !instance.removedLinks?.includes(system.baseLink) && !system.linkNames?.some(link => instance.removedLinks?.includes(link) && !system.toolLinks?.includes(link))).map(system => ({ ...system, instanceId: instance.id, label: `${instance.name} / ${system.name}` }));
     const joints = asset?.joints?.filter(joint => joint.type === 'revolute' || joint.type === 'continuous') || [];
     if (joints.length < 4) return [];
-    return [{ id: 'default', name: instance.name, instanceId: instance.id, label: instance.name, jointNames: joints.map(joint => joint.name), externalJointNames: [], linkNames: asset.links || [], tipLink: asset.metadata?.snapPoints?.find(point => point.id === 'flange')?.link || 'flange' }];
+    return [{ id: 'default', name: instance.name, instanceId: instance.id, label: instance.name, baseLink: joints[0].parent, jointNames: joints.map(joint => joint.name), externalJointNames: [], linkNames: asset.links || [], tipLink: asset.metadata?.snapPoints?.find(point => point.id === 'flange')?.link || 'flange' }];
   });
 }
 
@@ -23,7 +25,7 @@ export function externalAxesForRobot(instances, assets, system) {
   while (current && !visited.has(current.id)) {
     visited.add(current.id);
     const asset = byAsset.get(current.assetId);
-    const definitions = current.assetId === RAIL_ASSET_ID ? railJoints(railParameters(current.parameters)) : current.assetId === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(current.parameters)) : asset?.joints || [];
+    const definitions = current.assetId === RAIL_ASSET_ID ? railJoints(railParameters(current.parameters)) : current.assetId === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(current.parameters)) : current.assetId === HANDLING_GANTRY_ASSET_ID ? handlingGantryJoints(current.parameters) : asset?.joints || [];
     for (const joint of definitions) if (joint.type !== 'fixed' && (current.id !== system.instanceId || system.externalJointNames?.includes(joint.name))) axes.push({ key: `${current.id}:${joint.name}`, name: joint.name, label: `${current.name} / ${joint.name}`, unit: joint.type === 'prismatic' ? 'mm' : '°' });
     current = byId.get(current.parentId);
   }
@@ -69,7 +71,7 @@ export function operationAllowsAxis(operation, system, instanceId, jointName, in
 
 export function preferredTcpTool(tools, operation) {
   if (operation.tcpToolId) return tools.find(tool => tool.id === operation.tcpToolId) || null;
-  const kind = operation.type === 'waiting' || operation.type === 'home' ? 'handling' : operation.type;
+  const kind = getProcessStrategy(operation.type)?.defaults.tcpKind || operation.type;
   return tools.find(tool => tool.kind === kind && tool.active)
     || tools.find(tool => tool.kind === kind)
     || tools.find(tool => tool.active)

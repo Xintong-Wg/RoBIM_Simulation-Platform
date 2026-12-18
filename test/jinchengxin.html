@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>金诚信相机与抓取验证</title>
+  <style>body { margin: 0; font: 14px sans-serif; } #viewport { width: 100vw; height: 50vh; } pre { white-space: pre-wrap; margin: 20px; }</style>
+  <div id="viewport"></div>
+  <pre id="result">正在载入金诚信场景…</pre>
+  <script type="module">
+    import { createViewport } from '/src/scene.js';
+    import { handlingGantryAsset } from '/parametricHandlingGantry.js';
+    import { markerAsset } from '/markerZone.js';
+    import { operationPoints, workpieceForOperation, processTrajectoryVersion } from '/src/processSimulation.js';
+    import { assertSingleAxisTrajectory } from '/src/singleAxisMotion.js';
+    import { reusableOperationStartSeeds } from '/src/workflowPlanning.js';
+    import { waitingPointPosition } from '/src/waitingPoint.js';
+    const output = document.querySelector('#result');
+    const results = [];
+    window.jinchengxinValidation = results;
+    const show = () => { output.textContent = JSON.stringify(results, null, 2); };
+    try {
+      const bootstrap = await (await fetch('/api/bootstrap')).json();
+      const source = new URLSearchParams(location.search).get('source');
+      const project = source ? await (await fetch(source)).json() : bootstrap.scenes.find(scene => scene.name === '金诚信');
+      const assets = [...bootstrap.assets, handlingGantryAsset(), markerAsset];
+      const viewport = createViewport(document.querySelector('#viewport'), {});
+      viewport.setInstances(project.instances);
+      await Promise.all(project.instances.map(instance => viewport.add(instance, assets.find(asset => asset.id === instance.assetId))));
+      viewport.setProcessMode(true);
+      viewport.setProcess(project.process);
+      viewport.setCollisionSettings(project.process.collision);
+      viewport.fit();
+      results.push({ step: '场景载入', result: 'PASS' }); show();
+      const seed = {};
+      const planned = {};
+      const full = new URLSearchParams(location.search).has('full');
+      for (const operation of project.process.operations.filter(item => full || ['camera', 'handling'].includes(item.type))) {
+        const started = performance.now();
+        const workpieces = project.process.workpieces.map(item => workpieceForOperation({ ...operation, workpieceId: item.id }, project.process));
+        for (const workpiece of workpieces) viewport.setProcessWorkpiecePosition(workpiece.id, workpiece.position);
+        const points = operationPoints(operation, project.process);
+        results.push({ step: operation.name, workpieceId: operation.workpieceId, result: 'RUNNING' }); show();
+        const targetSeedValues = reusableOperationStartSeeds(operation, points, planned);
+        const trajectory = await viewport.planProcessOperation(operation, points, seed, { signal: AbortSignal.timeout(120000), targetSeedValues });
+        assertSingleAxisTrajectory(trajectory);
+        if (trajectory.version !== processTrajectoryVersion) throw new Error('轨迹版本错误');
+        const cloud = operation.type === 'camera' ? viewport.captureProcessCamera(operation, trajectory, workpieces) : null;
+        if (operation.type === 'camera' && !cloud.pointCount) throw new Error('相机未采集到点云');
+        trajectory.axes.forEach((axis, index) => { seed[`${axis.instanceId}:${axis.jointName}`] = (trajectory.home || trajectory.points.at(-1))[index]; });
+        planned[operation.id] = trajectory;
+        results.pop();
+        results.push({ step: operation.name, workpieceId: operation.workpieceId, result: 'PASS', seconds: (performance.now() - started) / 1000, pointCount: cloud?.pointCount, target: points[0].position, reached: trajectory.tcpPositions[0] }); show();
+      }
+      for (const operation of project.process.operations.filter(item => item.type === 'cutting')) {
+        const part = workpieceForOperation(operation, project.process);
+        const placement = project.instances.find(instance => instance.markerType === 'placement');
+        if (Math.hypot(...part.position.map((value, axis) => value - placement.position[axis])) > 1e-8) throw new Error('工艺路径不在放置区');
+      }
+      results.push({ step: '所有切割工序位于放置区', result: 'PASS' }); show();
+      const button = document.createElement('button');
+      button.textContent = '验证首道切割规划';
+      document.body.prepend(button);
+      const diagnostic = document.createElement('button');
+      diagnostic.textContent = '验证第三件连续切割';
+      document.body.prepend(diagnostic);
+      diagnostic.onclick = async () => {
+        diagnostic.disabled = true;
+        const values = {};
+        const trajectories = {};
+        const operations = project.process.operations.filter(item => item.workpieceId === project.process.tasks[0].workpieceIds[2] && ['cutting', 'waiting'].includes(item.type));
+        for (const original of operations) {
+          let operation = { ...original, returnHome: false };
+          if (operation.type === 'waiting') {
+            const predecessor = trajectories[operation.dependsOn];
+            operation = { ...operation, retractSourceType: 'cutting', waitingPosition: predecessor.retractPosition, waitTargetPosition: waitingPointPosition(predecessor.retractPosition, operation.tcpOffsetMm) };
+          }
+          for (const workpiece of project.process.workpieces.map(item => workpieceForOperation({ ...operation, workpieceId: item.id }, project.process))) viewport.setProcessWorkpiecePosition(workpiece.id, workpiece.position);
+          const points = operationPoints(operation, project.process);
+          const targetSeedValues = reusableOperationStartSeeds(operation, points, trajectories);
+          const started = performance.now();
+          results.push({ step: operation.name, result: 'RUNNING', seeds: targetSeedValues, flange: [operation.flangeReferenceAngleDeg, operation.flangeTiltLimitDeg] }); show();
+          try {
+            const trajectory = await viewport.planProcessOperation(operation, points, values, { targetSeedValues, signal: AbortSignal.timeout(120000) });
+            if (targetSeedValues.length && trajectory.axes.some((axis, index) => Math.abs(trajectory.points[0][index] - targetSeedValues[0][`${axis.instanceId}:${axis.jointName}`]) > 0.01)) throw new Error('重复切割改变了已验证起点的关节圈数');
+            trajectories[operation.id] = trajectory;
+            trajectory.axes.forEach((axis, index) => { values[`${axis.instanceId}:${axis.jointName}`] = trajectory.points.at(-1)[index]; });
+            results.push({ step: operation.name, result: 'PASS', seconds: (performance.now() - started) / 1000, start: trajectory.points[0], frame: trajectory.tcpFrames[0], maxTiltDeg: trajectory.maxTiltDeg }); show();
+          } catch (error) { results.push({ step: operation.name, result: 'FAIL', error: error.message }); show(); break; }
+        }
+      };
+      button.onclick = async () => {
+        button.disabled = true;
+        const operation = project.process.operations.find(item => item.type === 'cutting');
+        for (const workpiece of project.process.workpieces.map(item => workpieceForOperation({ ...operation, workpieceId: item.id }, project.process))) viewport.setProcessWorkpiecePosition(workpiece.id, workpiece.position);
+        const started = performance.now();
+        results.push({ step: '切割规划', result: 'RUNNING' }); show();
+        try {
+          const trajectory = await viewport.planProcessOperation(operation, operationPoints(operation, project.process), {}, { signal: AbortSignal.timeout(120000) });
+          results.push({ step: '切割规划', result: 'PASS', points: trajectory.points.length, seconds: (performance.now() - started) / 1000 });
+        } catch (error) { results.push({ step: '切割规划', result: 'FAIL', error: error.message }); }
+        show();
+      };
+      document.body.dataset.result = 'pass';
+    } catch (error) {
+      results.push({ result: 'FAIL', error: error.stack || error.message }); show();
+      document.body.dataset.result = 'fail';
+    }
+  </script>
+</html>

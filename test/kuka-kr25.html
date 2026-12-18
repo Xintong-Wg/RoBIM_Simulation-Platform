@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>KUKA KR 25 R3100-2 验证</title>
+  <style>body { margin: 0; font: 14px sans-serif; } #viewport { position: relative; width: 100vw; height: 72vh; } pre { white-space: pre-wrap; margin: 18px; }</style>
+  <div id="viewport"></div>
+  <pre id="result">正在载入 KUKA KR 25 R3100-2…</pre>
+  <script type="module">
+    import { createViewport } from '/src/scene.js';
+    import { Vector3 } from '/node_modules/three/build/three.module.js';
+
+    const output = document.querySelector('#result');
+    try {
+      const bootstrap = await (await fetch('/api/bootstrap')).json();
+      const asset = bootstrap.assets.find(item => item.name === 'KUKA KR 25 R3100-2');
+      if (!asset || asset.group !== 'arms' || asset.joints.length !== 6) throw new Error('机械臂资源注册错误');
+      const instance = { id: 'kr25-validation', assetId: asset.id, name: asset.name, position: [0, 0, 0], rotation: [0, 0, 0], snapPoints: asset.metadata.snapPoints, ...structuredClone(asset.metadata.instanceDefaults) };
+      const viewport = createViewport(document.querySelector('#viewport'), {});
+      viewport.setInstances([instance]);
+      await viewport.add(instance, asset);
+      viewport.fit();
+      const origin = link => viewport.linkWorldMatrix(instance.id, link);
+      const flange = origin('flange');
+      const expected = new Vector3(1.934591727, 0, 1.997);
+      if (new Vector3().setFromMatrixPosition(flange).distanceTo(expected) > 1e-8) throw new Error('法兰与 CAD 位置不符');
+      if (new Vector3(0, 0, 1).transformDirection(flange).distanceTo(new Vector3(1, 0, 0)) > 1e-8) throw new Error('法兰 Z 轴方向错误');
+      const axisChecks = [];
+      for (let index = 1; index <= 6; index++) {
+        const parent = index === 1 ? 'base_link' : `link_${index - 1}`;
+        const originalParent = origin(parent);
+        const originalFlange = origin('flange');
+        const joint = `joint_${index}`;
+        viewport.setProcessJointValues(new Map([[instance.id, { [joint]: instance.jointValues[joint] + .2 }]]));
+        const currentParent = origin(parent);
+        const currentFlange = origin('flange');
+        if (currentParent.elements.some((value, component) => Math.abs(value - originalParent.elements[component]) > 1e-10)) throw new Error(`A${index} 错误影响了上游部件`);
+        if (!currentFlange.elements.some((value, component) => Math.abs(value - originalFlange.elements[component]) > 1e-4)) throw new Error(`A${index} 未驱动法兰`);
+        viewport.setProcessJointValues(new Map([[instance.id, { [joint]: instance.jointValues[joint] }]]));
+        axisChecks.push(`A${index} 独立运动及层级正确`);
+      }
+      const files = asset.files.filter(name => /\.stl$/i.test(name));
+      if (files.length !== 14 || asset.metadata.meshes.length !== 7) throw new Error('网格数量不完整');
+      output.textContent = JSON.stringify({ result: 'PASS', asset: asset.name, category: '机械臂', links: 7, joints: 6, flangePositionM: expected.toArray(), checks: ['真实 WebGL 模型载入', '法兰坐标及方向正确', ...axisChecks], triangles: asset.metadata.meshes.reduce((total, mesh) => total + mesh.triangles, 0) }, null, 2);
+      document.body.dataset.result = 'pass';
+    } catch (error) {
+      output.textContent = `FAIL: ${error.stack || error.message}`;
+      document.body.dataset.result = 'fail';
+    }
+  </script>
+</html>

@@ -93,6 +93,34 @@ class WorkflowLibrary:
         if folder_id is not None and not any(folder['id'] == folder_id for folder in metadata['folders']):
             raise ValueError('目标文件夹不存在')
 
+    def seed(self, workflow, package_id, validate_only=False):
+        with _library_lock:
+            identity = workflow['id']
+            current = template_path(self.root, identity)
+            version = self.version_path(identity, workflow['version'])
+            document = {**workflow, 'name': library_name(workflow.get('name')), 'sourcePackageId': package_id}
+            archived = read_document(version)
+            if archived is not None and archived != document:
+                raise ValueError(f'流程 {identity} v{workflow["version"]} 已存在且内容不同')
+            if current.exists():
+                if self.head(identity).get('sourcePackageId') != package_id:
+                    raise ValueError(f'流程 ID {identity} 与现有流程冲突')
+                if not validate_only:
+                    self.archive(document)
+                return
+            if validate_only:
+                return
+            metadata = self.metadata()
+            folder_name = '已安装工艺包'
+            folder = next((item for item in metadata['folders'] if item['name'] == folder_name and item.get('parentId') is None), None)
+            if folder is None:
+                folder = self.save_folder({'name': folder_name})
+                metadata = self.metadata()
+            metadata['placements'][identity] = {'folderId': folder['id']}
+            self.archive(document)
+            write_document(self.metadata_path, metadata)
+            write_document(current, document)
+
     def save(self, workflow, workflow_id=None):
         with _library_lock:
             metadata = self.metadata()
@@ -109,6 +137,8 @@ class WorkflowLibrary:
             value.update(id=identity, name=library_name(workflow.get('name')),
                          version=previous['version'] + 1 if previous else 1,
                          updatedAt=timestamp())
+            if previous and previous.get('sourcePackageId'):
+                value['sourcePackageId'] = previous['sourcePackageId']
             if value.get('basedOnVersion') is not None:
                 if not previous:
                     raise ValueError('新流程不能引用历史版本')

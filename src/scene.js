@@ -1,13 +1,19 @@
+import { planningCheckpoint, throwIfPlanningAborted } from './planningCancellation.js';
 import * as THREE from 'three';
+import { jointEnvelope } from './jointEnvelope.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { OBB } from 'three/addons/math/OBB.js';
 import { RAIL_ASSET_ID, railJoints, railParameters, railUrdf } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters, gantryUrdf } from '../parametricGantry.js';
-import { availableTcpTools, collisionSettings, cuttingPoseLimits, defaultCollisionSettings, flangeAxisSign, flangeTargetZSign, handlingFlangeTiltLimit, handlingTcpTiltLimit, isFixedCamera, isTransitPoint, planRrtConnect, processTrajectoryVersion, solvePositionIK, transitWaypointTargets } from './processSimulation.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryJoints, handlingGantryUrdf } from '../parametricHandlingGantry.js';
+import { getProcessStrategy } from './processStrategyRegistry.js';
+import { availableTcpTools, collisionSettings, cuttingPoseLimits, defaultCollisionSettings, flangeAxisSign, flangeTargetZSign, isFixedCamera, isTransitPoint, planRrtConnectAsync, processTrajectoryVersion, solvePositionIK, transitWaypointTargets } from './processSimulation.js';
 import { defaultToolLink, fixedCameraTcpTools, operationAllowsAxis, preferredTcpTool, robotFlangeLink, robotSystemForOperation } from './robotSystems.js';
-import { alignedTcpEuler, flangeFaceDirection, flangeMountDirection, flangeWorldTilt } from './toolOrientation.js';
+import { alignedTcpEuler, flangeFaceDirection, flangeMountDirection } from './toolOrientation.js';
+import { processPoseLimits } from './processThresholds.js';
+import { coneDirectionFor, flangePlanningOrientation, orientationDeviation, orientationToleranceDeg, tcpPlanningOrientation } from './planningOrientation.js';
 import { createSnapOverlay } from './snapOverlay.js';
 import { createViewCube } from './viewCube.js';
 import { createMeasurement } from './measurement.js';
@@ -16,12 +22,27 @@ import { waitingAxisTarget } from './waitingPoint.js';
 import { capturePointCloud } from './virtualCamera.js';
 import { applyMaterialAppearance } from './materialAppearance.js';
 import { MARKER_ASSET_ID, markerHeight, markerKind, markerSize } from '../markerZone.js';
-import { jointInterpolation, kinematicJointDistance, sixthAxisUnwind, worldLiftTargets } from './transitPlanning.js';
+import { ikSearchSeeds, jointInterpolation, kinematicJointDistance, planningRandom, traceCartesianSegment, sixthAxisUnwind, worldLiftTargets } from './transitPlanning.js';
 import { meshesIntersect } from './collisionGeometry.js';
+import { capturePostGeometry } from './postCoordinates.js';
+import { cuttingSegmentMode } from '@robim/cutting-library';
+import { usesSingleAxisMotion } from './singleAxisMotion.js';
 
 const stlLoader = new STLLoader();
 const meshCache = new Map();
 const up = new THREE.Vector3(0, 0, 1);
+function robotLinkFor(mesh, linkNames) {
+  for (let parent = mesh; parent; parent = parent.parent) {
+    if (linkNames.has(parent)) return linkNames.get(parent);
+  }
+  return mesh.userData.meshLink;
+}
+
+function exchangeCandidates(initialLinks) {
+  return new Map(Object.entries(initialLinks).map(([id, links]) =>
+    [id, Object.fromEntries(Object.keys(links).map(name => [name, true]))]));
+}
+
 const isVisibleInHierarchy = node => {
   for (let current = node; current; current = current.parent) if (!current.visible) return false;
   return true;
@@ -68,7 +89,7 @@ export async function loadAssetGroup(asset, parameters) {
     group.add(outline);
     return group;
   }
-  if (!asset.urdf && asset.id !== RAIL_ASSET_ID && asset.id !== GANTRY_ASSET_ID) {
+  if (!asset.urdf && asset.id !== RAIL_ASSET_ID && asset.id !== GANTRY_ASSET_ID && asset.id !== HANDLING_GANTRY_ASSET_ID) {
     group.userData.links = new Map([['body', group]]);
     const file = asset.files.find(name => /\.stl$/i.test(name));
     if (file) {
@@ -79,8 +100,8 @@ export async function loadAssetGroup(asset, parameters) {
     }
     return group;
   }
-  let source = asset.id === GANTRY_ASSET_ID ? gantryUrdf(parameters) : railUrdf(parameters);
-  if (asset.id !== RAIL_ASSET_ID && asset.id !== GANTRY_ASSET_ID) {
+  let source = asset.id === HANDLING_GANTRY_ASSET_ID ? handlingGantryUrdf(parameters) : asset.id === GANTRY_ASSET_ID ? gantryUrdf(parameters) : railUrdf(parameters);
+  if (asset.id !== RAIL_ASSET_ID && asset.id !== GANTRY_ASSET_ID && asset.id !== HANDLING_GANTRY_ASSET_ID) {
     const response = await fetch(`/api/assets/${asset.id}/files/${encodeURIComponent(asset.urdf)}`);
     if (!response.ok) throw new Error(`无法加载 ${asset.name} 的 URDF`);
     source = (await response.text()).replace(/^\uFEFF/, '');
@@ -189,6 +210,8 @@ export function createViewport(container, callbacks) {
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.shadowMap.enabled = true;
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
   renderer.domElement.style.position = 'absolute';
   renderer.domElement.style.inset = '0';
   renderer.domElement.style.width = '100%';
@@ -224,7 +247,12 @@ export function createViewport(container, callbacks) {
   const snapOverlay = createSnapOverlay(scene, camera, container);
   const viewCube = createViewCube(container, camera, controls);
   const measurement = createMeasurement(scene, camera, container, callbacks.measure);
-  const processViewport = createProcessViewport(scene);
+  const processViewport = createProcessViewport(scene, {
+    loadAsset: asset => {
+      const existing = [...objects.values()].find(object => object.userData.asset?.id === asset.id);
+      return existing ? Promise.resolve(existing) : loadAssetGroup(asset);
+    },
+  });
   const collisionRoot = new THREE.Group();
   collisionRoot.userData.collisionOverlayRoot = true;
   collisionRoot.visible = false;
@@ -235,6 +263,8 @@ export function createViewport(container, callbacks) {
   let collisionReady = false;
   const flangeMarkers = new Map();
   let processOperations = [];
+  let currentProcess = null;
+  let collisionEntries = null;
   let measureMode = null;
   const gizmoTarget = new THREE.Group();
   scene.add(gizmoTarget);
@@ -246,6 +276,8 @@ export function createViewport(container, callbacks) {
   let transformStart = null;
   let moveEnabled = false;
   let processMode = false;
+  let selectedWorkpieceId = null;
+  let processMoveEnabled = true;
   let processSnap = null;
   let anchorCandidate = null;
   let snapEdit = null;
@@ -260,7 +292,18 @@ export function createViewport(container, callbacks) {
 
   const syncGizmo = () => {
     if (transformControls.dragging) return;
-    if (processMode) { transformControls.detach(); return; }
+    transformControls.enabled = !measureMode && (processMode ? processMoveEnabled && !processSnap : moveEnabled || Boolean(snapEdit));
+    transformControls.setMode(processMode ? 'translate' : snapEdit ? 'translate' : transformMode);
+    transformControls.setSpace(processMode || snapEdit || transformMode !== 'rotate' ? 'world' : 'local');
+    if (processMode) {
+      const position = processViewport.position(selectedWorkpieceId);
+      if (!position || !processMoveEnabled || processSnap) { transformControls.detach(); transformControls.axis = null; return; }
+      gizmoTarget.position.copy(position);
+      gizmoTarget.quaternion.identity();
+      gizmoTarget.updateMatrixWorld(true);
+      transformControls.attach(gizmoTarget);
+      return;
+    }
     if (selectedPartLinks) { transformControls.detach(); return; }
     const object = objects.get(selectedId);
     if (!object) {
@@ -298,6 +341,11 @@ export function createViewport(container, callbacks) {
     if (!event.value) syncGizmo();
   });
   transformControls.addEventListener('mouseDown', () => {
+    if (processMode) {
+      const position = processViewport.position(selectedWorkpieceId);
+      transformStart = position && processMoveEnabled ? { workpieceId: selectedWorkpieceId, position } : null;
+      return;
+    }
     const object = objects.get(selectedId);
     if (!object) return;
     object.updateWorldMatrix(true, false);
@@ -309,6 +357,11 @@ export function createViewport(container, callbacks) {
     };
   });
   transformControls.addEventListener('objectChange', () => {
+    renderer.shadowMap.needsUpdate = true;
+    if (processMode) {
+      if (transformStart?.workpieceId) processViewport.setWorkpiecePosition(transformStart.workpieceId, gizmoTarget.position.toArray());
+      return;
+    }
     const object = objects.get(selectedId);
     if (!object || !transformStart) return;
     gizmoTarget.updateMatrixWorld(true);
@@ -329,6 +382,11 @@ export function createViewport(container, callbacks) {
     callbacks.transform(selectedId, object.position.toArray(), [object.rotation.x, object.rotation.y, object.rotation.z]);
   });
   transformControls.addEventListener('mouseUp', () => {
+    if (processMode) {
+      if (transformStart?.workpieceId && transformStart.position.distanceTo(gizmoTarget.position) > 1e-8) callbacks.moveWorkpiece?.(transformStart.workpieceId, gizmoTarget.position.toArray());
+      transformStart = null;
+      return;
+    }
     if (!snapEdit && transformControls.mode === 'translate' && selectedId) callbacks.drop(selectedId);
     transformStart = null;
   });
@@ -374,7 +432,16 @@ export function createViewport(container, callbacks) {
   const onDown = event => {
     if (event.button === 2) { rightPointerStart = [event.clientX, event.clientY]; return; }
     if (event.button !== 0) return;
+    if (measureMode) {
+      setPointer(event);
+      const targets = [...objects.values()];
+      if (processMode) targets.push(...processViewport.captureMeshes().map(({ mesh }) => mesh));
+      const intersection = raycaster.intersectObjects(targets, true).find(item => item.object.isMesh && !item.object.userData.markerZone && isVisibleInHierarchy(item.object));
+      if (intersection) measurement.pick(intersection);
+      return;
+    }
     if (processMode) {
+      if (transformControls.axis || transformControls.dragging) return;
       setPointer(event);
       if (processSnap) {
         if (anchorCandidate) callbacks.applyProcessSnap?.(processSnap, anchorCandidate);
@@ -396,20 +463,9 @@ export function createViewport(container, callbacks) {
       }
       const workpieceId = processViewport.pick(raycaster);
       processViewport.select(workpieceId);
+      selectedWorkpieceId = workpieceId;
+      syncGizmo();
       callbacks.selectWorkpiece?.(workpieceId);
-      const position = workpieceId ? processViewport.position(workpieceId) : null;
-      if (!position) return;
-      plane.set(up, -position.z);
-      if (!raycaster.ray.intersectPlane(plane, hit)) return;
-      dragging = { kind: 'workpiece', id: workpieceId, start: hit.clone(), position, clientX: event.clientX, clientY: event.clientY, moved: false };
-      controls.enabled = false;
-      renderer.domElement.setPointerCapture(event.pointerId);
-      return;
-    }
-    if (measureMode) {
-      setPointer(event);
-      const intersection = raycaster.intersectObjects([...objects.values()], true).find(item => item.object.isMesh && !item.object.userData.markerZone && isVisibleInHierarchy(item.object));
-      if (intersection) measurement.pick(intersection);
       return;
     }
     updateRotationSnap(event);
@@ -472,10 +528,6 @@ export function createViewport(container, callbacks) {
       callbacks.moveProcessPoint?.(dragging.operationId, dragging.index, world.toArray());
       return;
     }
-    if (dragging.kind === 'workpiece') {
-      callbacks.moveWorkpiece?.(dragging.id, world.toArray());
-      return;
-    }
     const instance = instances.find(item => item.id === dragging.id);
     const parentObject = instance?.parentId ? objects.get(instance.parentId) : null;
     const parent = instance?.parentLink ? parentObject?.userData.links?.get(instance.parentLink) || parentObject : parentObject;
@@ -483,10 +535,11 @@ export function createViewport(container, callbacks) {
     callbacks.move(dragging.id, local.toArray());
   };
   const onUp = event => {
+    const cancelled = event.type === 'pointercancel';
     if (dragging?.kind === 'process-point') {
-      if (dragging.moved && dragging.snapCandidate) callbacks.moveProcessPoint?.(dragging.operationId, dragging.index, dragging.snapCandidate);
+      if (!cancelled && dragging.moved && dragging.snapCandidate) callbacks.moveProcessPoint?.(dragging.operationId, dragging.index, dragging.snapCandidate);
       processViewport.clearAnchor();
-    } else if (dragging?.moved && dragging.kind !== 'workpiece') callbacks.drop(dragging.id);
+    } else if (!cancelled && dragging?.moved && dragging.kind !== 'workpiece') callbacks.drop(dragging.id);
     dragging = null;
     controls.enabled = true;
     if (renderer.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
@@ -508,6 +561,7 @@ export function createViewport(container, callbacks) {
   renderer.domElement.addEventListener('pointerdown', onDown);
   renderer.domElement.addEventListener('pointermove', onMove);
   renderer.domElement.addEventListener('pointerup', onUp);
+  renderer.domElement.addEventListener('pointercancel', onUp);
   renderer.domElement.addEventListener('contextmenu', onContextMenu);
 
   const resize = () => {
@@ -522,10 +576,37 @@ export function createViewport(container, callbacks) {
   let frame;
   let viewportActive = true;
   let lastSnapUpdate = 0;
-  const animate = now => { frame = requestAnimationFrame(animate); if (!viewportActive) return; callbacks.frame?.(now); controls.update(); viewCube.update(); updateFlangeMarkers(); if (collisionReady) updateCollisionOverlay(); if (!processMode || now - lastSnapUpdate >= 100) { snapOverlay.update(instances, selectedId, objects); lastSnapUpdate = now; } measurement.update(); renderer.render(scene, camera); };
+  let lastCollisionUpdate = -Infinity;
+  const animate = now => {
+    frame = requestAnimationFrame(animate);
+    // The planner moves joints through trial poses behind the progress overlay.
+    if (!viewportActive || callbacks.planning?.()) return;
+    callbacks.frame?.(now);
+    controls.update();
+    viewCube.update();
+    updateFlangeMarkers();
+    if (collisionReady && now - lastCollisionUpdate >= 100) {
+      updateCollisionOverlay();
+      lastCollisionUpdate = now;
+    }
+    const moving = Boolean(dragging?.moved || (transformControls.dragging && transformControls.mode === 'translate'));
+    const editingSnap = !processMode && Boolean(snapEdit);
+    snapOverlay.setVisible(moving || editingSnap || (processMode && Boolean(processSnap)));
+    if (!processMode || now - lastSnapUpdate >= 100) {
+      const snapInstances = editingSnap ? instances.filter(instance => instance.id === snapEdit.instanceId) : instances;
+      snapOverlay.update(snapInstances, processMode || editingSnap ? null : selectedId, objects);
+      lastSnapUpdate = now;
+    }
+    measurement.update();
+    renderer.render(scene, camera);
+  };
   animate(performance.now());
 
-  const operationSystem = operation => robotSystemForOperation(operation, instances, [...objects.values()].map(object => object.userData.asset).filter(Boolean));
+  const operationSystemCache = new Map();
+  const operationSystem = operation => {
+    if (!operationSystemCache.has(operation)) operationSystemCache.set(operation, robotSystemForOperation(operation, instances, [...objects.values()].map(object => object.userData.asset).filter(Boolean)));
+    return operationSystemCache.get(operation);
+  };
   const operationToolCache = new Map();
   const operationTool = operation => {
     const key = `${operation.id}:${operation.robotId}:${operation.robotSystemId || ''}:${operation.tcpToolId || ''}:${operation.type}:${operation.retractSourceType || ''}`;
@@ -659,7 +740,13 @@ export function createViewport(container, callbacks) {
   };
   const collectCollisionEntries = () => {
     const movingMeshes = new Set();
-    for (const operation of processOperations) if (!isFixedCamera(operation) && operation.robotId) for (const mesh of movingMeshesFor(operation)) movingMeshes.add(mesh);
+    const systems = new Set();
+    for (const operation of processOperations) if (!isFixedCamera(operation) && operation.robotId) {
+      const key = `${operation.robotId}:${operation.robotSystemId || ''}`;
+      if (systems.has(key)) continue;
+      systems.add(key);
+      for (const mesh of movingMeshesFor(operation)) movingMeshes.add(mesh);
+    }
     const toolMeshes = new Set();
     const toolEntries = [];
     for (const operation of processOperations) {
@@ -674,7 +761,7 @@ export function createViewport(container, callbacks) {
         toolEntries.push({ key: `tool:${operation.id}:${node.uuid}`, type: 'tool', operationId: operation.id, name: `${operation.name} 工具头`, mesh: node });
         count += 1;
       });
-      if (!count) toolEntries.push({ key: `tool:${operation.id}:anchor`, type: 'tool', operationId: operation.id, name: `${operation.name} 工具头`, position: tool.anchor.getWorldPosition(new THREE.Vector3()) });
+      if (!count) toolEntries.push({ key: `tool:${operation.id}:anchor`, type: 'tool', operationId: operation.id, name: `${operation.name} 工具头`, anchor: tool.anchor });
     }
     const sceneEntries = [];
     scene.traverse(node => {
@@ -696,7 +783,7 @@ export function createViewport(container, callbacks) {
     visual.userData.collisionHelper = true;
     visual.renderOrder = 7;
     collisionRoot.add(visual);
-    const volume = { entry, visual, box: new THREE.Box3() };
+    const volume = { entry, visual, box: new THREE.Box3(), matrix: new THREE.Matrix4(), geometry: null, inflation: null };
     collisionVolumes.set(entry.key, volume);
     return volume;
   };
@@ -739,7 +826,8 @@ export function createViewport(container, callbacks) {
       return;
     }
     collisionRoot.visible = true;
-    const { sceneEntries, toolEntries } = collectCollisionEntries();
+    scene.updateMatrixWorld();
+    const { sceneEntries, toolEntries } = collisionEntries ||= collectCollisionEntries();
     const entries = [...sceneEntries, ...toolEntries];
     const operationSignature = processOperations.filter(operation => !isFixedCamera(operation) && operation.robotId).map(operation => operation.id).sort().join('|');
     const signature = `${entries.map(entry => entry.key).sort().join('|')}::${operationSignature}`;
@@ -754,9 +842,16 @@ export function createViewport(container, callbacks) {
     for (const entry of entries) {
       const volume = collisionVolumes.get(entry.key);
       if (!volume) continue;
-      const box = entry.mesh ? new THREE.Box3().setFromObject(entry.mesh) : new THREE.Box3().setFromCenterAndSize(entry.position, new THREE.Vector3(0.12, 0.12, 0.12));
-      box.expandByScalar((entry.type === 'tool' ? collisionOptions.toolInflationMm : collisionOptions.sceneInflationMm) / 1000);
-      volume.box.copy(box);
+      const inflation = (entry.type === 'tool' ? collisionOptions.toolInflationMm : collisionOptions.sceneInflationMm) / 1000;
+      const box = volume.box;
+      if (!entry.mesh) box.setFromCenterAndSize(entry.anchor.getWorldPosition(new THREE.Vector3()), new THREE.Vector3(0.12, 0.12, 0.12)).expandByScalar(inflation);
+      else if (volume.geometry !== entry.mesh.geometry || volume.inflation !== inflation || !volume.matrix.equals(entry.mesh.matrixWorld)) {
+        if (!entry.mesh.geometry.boundingBox) entry.mesh.geometry.computeBoundingBox();
+        box.copy(entry.mesh.geometry.boundingBox).applyMatrix4(entry.mesh.matrixWorld).expandByScalar(inflation);
+        volume.geometry = entry.mesh.geometry;
+        volume.inflation = inflation;
+        volume.matrix.copy(entry.mesh.matrixWorld);
+      }
       const center = box.getCenter(new THREE.Vector3());
       const size = box.getSize(new THREE.Vector3());
       volume.visual.position.copy(center);
@@ -809,17 +904,32 @@ export function createViewport(container, callbacks) {
       marker.actual.position.copy(pose.position);
       marker.actual.setDirection(pose.direction);
       marker.target.position.copy(pose.position).add(new THREE.Vector3(0.12, 0, 0));
-      marker.target.setDirection(new THREE.Vector3(0, 0, flangeTargetZSign(marker.operation, instances)));
+      marker.target.setDirection(coneDirectionFor(pose.direction, flangePlanningOrientation(marker.operation, instances).angleDeg));
     }
   }
 
   return {
+    setGridVisible(visible) { grid.visible = visible; },
     setActive(active) { viewportActive = active; if (active) resize(); },
-    setProcess(process) { processOperations = process?.operations || []; collisionOptions = collisionSettings(process); processViewport.update(process); syncFlangeMarkers(); },
+    setProcess(process, display) {
+      if (display) processViewport.setDisplay(display);
+      const changed = currentProcess?.operations !== process?.operations;
+      if (changed || currentProcess?.workpieces !== process?.workpieces || currentProcess?.tasks !== process?.tasks) collisionEntries = null;
+      currentProcess = process;
+      processOperations = process?.operations || [];
+      collisionOptions = collisionSettings(process);
+      if (changed) { operationSystemCache.clear(); operationToolCache.clear(); }
+      if (processMode) {
+        const assets = [...objects.values()].map(object => object.userData.asset).filter(Boolean);
+        processViewport.update(process, assets);
+        if (changed) syncFlangeMarkers();
+        if (processMoveEnabled) syncGizmo();
+      }
+    },
     setCollisionSettings(settings) { collisionOptions = collisionSettings({ collision: settings }); collisionRoot.visible = processMode && (collisionOptions.showCollision || collisionOptions.showDistance); },
     processFlangeWorldDirection(operation) { return flangeDirectionFor(operation)?.direction.toArray() || null; },
     processFixedCameraTcpPose(operation) { return fixedCameraPose(operation); },
-    setProcessWorkpiecePosition(id, position) { processViewport.setWorkpiecePosition(id, position); },
+    setProcessWorkpiecePosition(id, position) { processViewport.setWorkpiecePosition(id, position); if (processMoveEnabled && selectedWorkpieceId === id) syncGizmo(); },
     setProcessActivePointPosition(id, position) { processViewport.setActivePointPosition(id, position); },
     processToolWorldPosition(operation, seedValues = null) {
       const tool = operationTool(operation);
@@ -842,6 +952,7 @@ export function createViewport(container, callbacks) {
     },
     captureProcessCamera(operation, trajectory, workpiecePositions = []) {
       if (operation.type !== 'camera' || !trajectory?.points?.length) return null;
+      if (!processMode) processViewport.update(currentProcess);
       try {
         trajectory.axes.forEach((axis, index) => {
           const joint = objects.get(axis.instanceId)?.userData.joints?.get(axis.jointName);
@@ -908,15 +1019,19 @@ export function createViewport(container, callbacks) {
         flangeFrame.removeFromParent();
       }
     },
-    setProcessSnap(snap) { processSnap = snap; anchorCandidate = null; processViewport.clearAnchor(); renderer.domElement.style.cursor = snap ? 'crosshair' : processMode ? 'grab' : 'default'; },
+    setProcessSnap(snap) { processSnap = snap; syncGizmo(); anchorCandidate = null; processViewport.clearAnchor(); renderer.domElement.style.cursor = snap ? 'crosshair' : processMode ? 'grab' : 'default'; },
     selectProcessPoint(point) { processViewport.selectPoint(point); },
-    selectWorkpiece(id) { processViewport.select(id); },
-    setProcessMode(enabled) { processMode = enabled; processViewport.setVisible(enabled); collisionRoot.visible = enabled && (collisionOptions.showCollision || collisionOptions.showDistance); renderer.shadowMap.enabled = !enabled; renderer.setPixelRatio(Math.min(devicePixelRatio, enabled ? 1 : 2)); if (!enabled) plane.set(up, 0); transformControls.enabled = !enabled && !measureMode && (moveEnabled || Boolean(snapEdit)); syncGizmo(); renderer.domElement.style.cursor = processSnap ? 'crosshair' : enabled ? 'grab' : 'default'; },
+    selectWorkpiece(id) { selectedWorkpieceId = id; processViewport.select(id); syncGizmo(); },
+    setProcessMoveEnabled(enabled) { processMoveEnabled = enabled; syncGizmo(); },
+    setProcessMode(enabled) { processMode = enabled; if (enabled) { processViewport.update(currentProcess); syncFlangeMarkers(); collisionEntries = null; lastCollisionUpdate = -Infinity; } processViewport.setVisible(enabled); collisionRoot.visible = enabled && (collisionOptions.showCollision || collisionOptions.showDistance); renderer.shadowMap.enabled = !enabled; renderer.shadowMap.needsUpdate = true; renderer.setPixelRatio(Math.min(devicePixelRatio, enabled ? 1 : 2)); if (!enabled) plane.set(up, 0); syncGizmo(); renderer.domElement.style.cursor = processSnap ? 'crosshair' : enabled ? 'grab' : 'default'; },
     snapWorkpieceBottom(id) { return processViewport.snapHeight(id, [...objects.values()]); },
-    setMeasureMode(mode) { measureMode = mode; transformControls.enabled = !mode && (moveEnabled || Boolean(snapEdit)); measurement.setMode(mode); },
+    setMeasureMode(mode) { measureMode = mode; syncGizmo(); measurement.setMode(mode); },
     setInstances(nextInstances) {
+      renderer.shadowMap.needsUpdate = true;
       instances = nextInstances;
+      operationSystemCache.clear();
       operationToolCache.clear();
+      collisionEntries = null;
       for (const instance of nextInstances) {
         const object = objects.get(instance.id);
         if (!object) continue;
@@ -947,7 +1062,7 @@ export function createViewport(container, callbacks) {
           if (joint.type === 'revolute' || joint.type === 'continuous') joint.motion.quaternion.setFromAxisAngle(joint.axis, value);
         }
         const removedLinks = new Set(instance.removedLinks || []);
-        for (const [name, link] of object.userData.links || []) link.visible = !removedLinks.has(name);
+        for (const [name, link] of object.userData.links || []) link.visible = !removedLinks.has(name) && instance.exchangeLinks?.[name] !== false;
         object.traverse(node => {
           if (!node.isMesh) return;
           let parent = node.parent;
@@ -970,8 +1085,17 @@ export function createViewport(container, callbacks) {
         });
       }
       for (const [id, object] of objects) if (!nextInstances.some(instance => instance.id === id)) { object.removeFromParent(); objects.delete(id); }
-      syncFlangeMarkers();
+      if (processMode) syncFlangeMarkers();
       syncGizmo();
+    },
+    setPlaybackLinks(visibility) {
+      for (const [id, values] of visibility) {
+        const instance = instances.find(item => item.id === id);
+        for (const [name, visible] of Object.entries(values)) {
+          const link = objects.get(id)?.userData.links?.get(name);
+          if (link) link.visible = visible && !instance?.removedLinks?.includes(name);
+        }
+      }
     },
     setProcessJointValues(updates) {
       for (const [instanceId, values] of updates) {
@@ -986,6 +1110,10 @@ export function createViewport(container, callbacks) {
     },
     async add(instance, asset) {
       const object = await loadAssetGroup(asset, instance.parameters);
+      if (!instances.some(item => item.id === instance.id && item.assetId === asset.id)) {
+        object.traverse(node => { if (Array.isArray(node.material)) node.material.forEach(material => material.dispose()); else node.material?.dispose(); });
+        return;
+      }
       const previous = objects.get(instance.id);
       object.userData.instanceId = instance.id;
       object.userData.defaultColor = asset.metadata?.defaultColor || '#89939e';
@@ -1003,12 +1131,12 @@ export function createViewport(container, callbacks) {
         previous.removeFromParent();
       }
       this.setInstances(instances);
-      if (objects.size === 1) this.fit();
+      if (instances.length === 1 && !previous) this.fit();
     },
     select(id, links = null) { selectedId = id; selectedPartLinks = links?.length ? new Set(links) : null; this.setInstances(instances); },
     setMoveEnabled(enabled) {
       moveEnabled = enabled;
-      transformControls.enabled = !processMode && !measureMode && (enabled || Boolean(snapEdit));
+      syncGizmo();
       if (!transformControls.enabled) transformControls.axis = null;
       renderer.domElement.style.cursor = snapEdit ? 'crosshair' : enabled ? 'move' : 'default';
     },
@@ -1016,12 +1144,20 @@ export function createViewport(container, callbacks) {
       snapEdit = edit;
       snapAnchorMode = mode;
       snapPickTolerancePx = tolerancePx;
-      transformControls.enabled = !processMode && !measureMode && (moveEnabled || Boolean(edit));
-      transformControls.setMode(edit ? 'translate' : transformMode);
-      transformControls.setSpace(edit ? 'world' : transformMode === 'rotate' ? 'local' : 'world');
+      syncGizmo();
       if (!transformControls.enabled) transformControls.axis = null;
       renderer.domElement.style.cursor = edit ? 'crosshair' : moveEnabled ? 'move' : 'default';
-      syncGizmo();
+    },
+    isRootLink(id, link) {
+      const data = objects.get(id)?.userData;
+      return Boolean(data?.links?.has(link) && !data.linkMounts?.has(link));
+    },
+    isInsideBranch(id, link, targetId, targetLink) {
+      const branch = objects.get(id)?.userData.links?.get(link);
+      const object = objects.get(targetId);
+      let node = targetLink ? object?.userData.links?.get(targetLink) : object;
+      while (node) { if (node === branch) return true; node = node.parent; }
+      return false;
     },
     linkWorldMatrix(id, link) {
       const object = objects.get(id);
@@ -1030,7 +1166,50 @@ export function createViewport(container, callbacks) {
       target.updateWorldMatrix(true, false);
       return target.matrixWorld.clone();
     },
-    planProcessOperation(operation, points, seedValues = {}) {
+    postProcessBase(system) {
+      const robot = objects.get(system.instanceId);
+      const baseLink = system.baseLink || robot?.userData.asset?.joints?.find(joint => joint.name === system.jointNames[0])?.parent;
+      const base = robot?.userData.links?.get(baseLink);
+      if (!base) throw new Error('所选机器人缺少可识别的本体基座 link');
+      base.updateWorldMatrix(true, false);
+      return { baseLink, matrix: base.matrixWorld.toArray() };
+    },
+    capturePostOperationGeometry(operation, trajectory) {
+      const system = operationSystem(operation);
+      const robot = objects.get(operation.robotId);
+      if (!system || !robot) throw new Error(`${operation.name} 的机器人尚未加载`);
+      const { baseLink } = this.postProcessBase(system);
+      const base = robot.userData.links.get(baseLink);
+      const flange = robot.userData.links.get(robotFlangeLink(system));
+      const configuredTool = operationTool(operation);
+      if (!flange || !configuredTool) throw new Error(`${operation.name} 缺少有效的法兰或 TCP`);
+      const axes = trajectory.axes.map(axis => objects.get(axis.instanceId)?.userData.joints?.get(axis.jointName));
+      if (axes.some(axis => !axis)) throw new Error(`${operation.name} 的轨迹关节已失效`);
+      const tool = new THREE.Group();
+      tool.position.set(...configuredTool.position);
+      tool.rotation.set(...configuredTool.rotation, 'ZYX');
+      configuredTool.anchor.add(tool);
+      let flangeFrame = null;
+      try {
+        if (!configuredTool.tcpToolId) {
+          flangeFrame = flangeFrameFor(robot, system);
+          if (!flangeFrame) throw new Error(`${operation.name} 缺少法兰坐标系`);
+          flangeFrame.updateWorldMatrix(true, false);
+          configuredTool.anchor.updateWorldMatrix(true, false);
+          const normal = new THREE.Vector3(0, 0, 1).transformDirection(flangeFrame.matrixWorld).transformDirection(configuredTool.anchor.matrixWorld.clone().invert());
+          tool.rotation.set(...alignedTcpEuler(normal, configuredTool.rotation), 'ZYX');
+        }
+        return { baseLink, flangeDirection: flangeFaceDirection(flange).multiplyScalar(flangeAxisSign(operation, instances)).normalize().toArray(), ...capturePostGeometry({ base, flange, tool, axes, trajectory }) };
+      } finally {
+        tool.removeFromParent();
+        flangeFrame?.removeFromParent();
+      }
+    },
+    async planProcessOperation(operation, points, seedValues = {}, { pointPreview = false, signal, targetSeedValues = [] } = {}) {
+      const checkpoint = planningCheckpoint(signal);
+      throwIfPlanningAborted(signal);
+      if (!processMode) processViewport.update(currentProcess);
+      if (operation.type === 'cutting' && operation.includeContourDemo === false && !points.length) throw new Error('轮廓演示已关闭，图纸没有可执行的坡口刀路；请检查坡口标注或开启轮廓演示');
       if (operation.type === 'camera' && !isFixedCamera(operation)) {
         const system = operationSystem(operation);
         const selectedTool = system && preferredTcpTool(availableTcpTools(instances, operation.robotId, system), operation);
@@ -1057,7 +1236,7 @@ export function createViewport(container, callbacks) {
       const axes = [];
       for (const [instanceId, object] of objects) {
         const asset = object.userData.asset;
-        const definitions = asset?.id === RAIL_ASSET_ID ? railJoints(railParameters(object.userData.parameters)) : asset?.id === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(object.userData.parameters)) : asset?.joints || [];
+        const definitions = asset?.id === RAIL_ASSET_ID ? railJoints(railParameters(object.userData.parameters)) : asset?.id === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(object.userData.parameters)) : asset?.id === HANDLING_GANTRY_ASSET_ID ? handlingGantryJoints(object.userData.parameters) : asset?.joints || [];
         for (const definition of definitions) {
           if (!operationAllowsAxis(operation, system, instanceId, definition.name, instances)) continue;
           const joint = object.userData.joints?.get(definition.name);
@@ -1065,7 +1244,7 @@ export function createViewport(container, callbacks) {
           let node = tool.parent;
           while (node && node !== joint.motion) node = node.parent;
           if (!node) continue;
-          axes.push({ instanceId, name: definition.name, ...joint, lower: Number.isFinite(definition.lower) ? definition.lower : -Math.PI * 2, upper: Number.isFinite(definition.upper) ? definition.upper : Math.PI * 2, value: Number(seedValues[`${instanceId}:${definition.name}`] ?? instances.find(item => item.id === instanceId)?.jointValues?.[definition.name] ?? 0) });
+          axes.push({ instanceId, name: definition.name, ...joint, assetId: asset.id, motionPolicy: asset?.metadata?.motionPolicy, lower: Number.isFinite(definition.lower) ? definition.lower : -Math.PI * 2, upper: Number.isFinite(definition.upper) ? definition.upper : Math.PI * 2, value: Number(seedValues[`${instanceId}:${definition.name}`] ?? instances.find(item => item.id === instanceId)?.jointValues?.[definition.name] ?? 0) });
         }
       }
       if (axes.length < 3) { tool.removeFromParent(); flangeFrame.removeFromParent(); throw new Error(`${operation.name} 的机器人有效关节不足`); }
@@ -1083,26 +1262,56 @@ export function createViewport(container, callbacks) {
         return [{ index, target: waitingAxisTarget(start[index], offset, axis.type, axis.lower, axis.upper), lower: axis.lower, upper: axis.upper }];
       }) : [];
       const targetZSign = flangeTargetZSign(operation, instances);
-      const preferredDirection = [0, 0, targetZSign];
-      const handlingTiltLimit = handlingFlangeTiltLimit(operation);
+      const motionStrategy = getProcessStrategy(operation.type);
+      const strategyDefaults = motionStrategy?.defaults || {};
       const motionType = operation.type === 'waiting' || operation.type === 'home' ? 'handling' : operation.type;
-      const poseLimits = operation.type === 'waiting' ? { tcpTolerance: Math.PI, flangeTilt: Math.PI } : motionType === 'cutting' ? cuttingPoseLimits(operation) : motionType === 'camera' ? { tcpTolerance: Math.PI / 4, flangeTilt: Math.PI } : { tcpTolerance: handlingTiltLimit, flangeTilt: handlingTiltLimit };
+      const libraryCutting = motionType === 'cutting' && points.every(point => point.processSource === 'cutting-library');
+      const cuttingLimits = cuttingPoseLimits(operation);
+      const flangeOrientation = flangePlanningOrientation(operation, instances, strategyDefaults.flangeTiltLimitDeg ?? 20);
+      const tcpOrientation = tcpPlanningOrientation(operation, strategyDefaults.tcpToleranceDeg ?? 10);
+      const defaultTcpTolerance = motionType === 'cutting' ? cuttingLimits.tcpTolerance : motionType === 'handling' ? THREE.MathUtils.degToRad(flangeOrientation.toleranceDeg) : THREE.MathUtils.degToRad(orientationToleranceDeg(operation.tcpToleranceDeg, strategyDefaults.tcpToleranceDeg ?? 10, 180));
+      const poseLimits = processPoseLimits(operation, operation.type === 'waiting' ? { tcpTolerance: Math.PI, flangeTilt: Math.PI, tcpTilt: Math.PI } : { tcpTolerance: defaultTcpTolerance, flangeTilt: THREE.MathUtils.degToRad(flangeOrientation.toleranceDeg), tcpTilt: THREE.MathUtils.degToRad(tcpOrientation.toleranceDeg) });
+      // Library poses include slope, tangent and roll. A world-down cone would
+      // override drawing angles; enforce the full per-point target instead.
+      if (libraryCutting) poseLimits.tcpTilt = Math.PI;
+      const constrainedAxes = [poseLimits.flangeTilt < Math.PI && '法兰', poseLimits.tcpTilt < Math.PI && 'TCP'].filter(Boolean);
+      const routeFailure = constrainedAxes.length ? `避障或${constrainedAxes.join('、')}目标夹角` : '避障';
+      const searchConstraint = poseLimits.flangeTilt < Math.PI ? { frame: flangeFrame, angleDeg: flangeOrientation.angleDeg } : poseLimits.tcpTilt < Math.PI ? { frame: tool, angleDeg: tcpOrientation.angleDeg } : null;
+      const preferredDirectionForCurrent = (offset = 0) => {
+        if (!searchConstraint) return null;
+        axes.forEach(axis => {
+          if (axis.type === 'prismatic') axis.motion.position.copy(axis.axis).multiplyScalar(axis.value);
+          else axis.motion.quaternion.setFromAxisAngle(axis.axis, axis.value);
+        });
+        searchConstraint.frame.updateWorldMatrix(true, false);
+        const direction = new THREE.Vector3(0, 0, 1).transformDirection(searchConstraint.frame.matrixWorld);
+        return coneDirectionFor(direction, searchConstraint.angleDeg, offset).toArray();
+      };
+      const searchOptions = (offset, options) => searchConstraint ? { ...options, preferredDirection: preferredDirectionForCurrent(offset), orientationFrame: searchConstraint.frame, orientationWeight: 0.9, orientationIterations: 70 } : options;
       const safeDistanceMm = motionType === 'handling' ? Math.max(0, Number(operation.safeDistanceMm) || 0) : 0;
       const planningWeight = motionType === 'handling' ? Math.max(0, Math.min(10, Number(operation.planningWeight ?? 1) || 0)) : 1;
       try {
-        if (points.length > 1000) throw new Error(`${operation.name} 超过 1000 个点位，请简化轮廓`);
+        const pointLimit = libraryCutting ? 100000 : 1000;
+        if (points.length > pointLimit) throw new Error(`${operation.name} 超过 ${pointLimit} 个点位，请简化轮廓`);
+        for (const [instanceId, object] of objects) for (const [name, joint] of object.userData.joints || []) {
+          const value = seedValues[`${instanceId}:${name}`];
+          if (!Number.isFinite(value)) continue;
+          if (joint.type === 'prismatic') joint.motion.position.copy(joint.axis).multiplyScalar(value);
+          else if (joint.type !== 'fixed') joint.motion.quaternion.setFromAxisAngle(joint.axis, value);
+        }
         axes.forEach(axis => {
           if (axis.type === 'prismatic') axis.motion.position.copy(axis.axis).multiplyScalar(axis.value);
           else axis.motion.quaternion.setFromAxisAngle(axis.axis, axis.value);
         });
         tool.updateWorldMatrix(true, false);
         flangeFrame.updateWorldMatrix(true, false);
-        const tcpDirection = new THREE.Vector3(0, 0, 1).transformDirection(tool.matrixWorld);
-        const flangeDirection = new THREE.Vector3(0, 0, 1).transformDirection(flangeFrame.matrixWorld);
-        const tcpTilt = Math.acos(THREE.MathUtils.clamp(tcpDirection.dot(flangeDirection), -1, 1));
-        const tcpTiltLimit = handlingTcpTiltLimit(operation);
-        if (operation.type !== 'waiting' && operation.type !== 'home' && motionType === 'handling' && tcpTilt > tcpTiltLimit) throw new Error(`${operation.name} 的 TCP +Z 与法兰面正方向相差 ${(tcpTilt * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(tcpTiltLimit * 180 / Math.PI).toFixed(0)}°；请在零件工序中点击“将 TCP +Z 对齐法兰面正方向”`);
         const initialPosition = tool.getWorldPosition(new THREE.Vector3());
+        const envelope = jointEnvelope(axes);
+        envelope.check(start);
+        const prescribed = !pointPreview && motionStrategy?.planJointPath?.(operation, points, instances, start);
+        if (prescribed?.initialLinks) {
+          this.setPlaybackLinks(exchangeCandidates(prescribed.initialLinks));
+        }
         const movingMeshes = movingMeshesFor(operation);
         const linkNames = new Map(robot.userData.links ? [...robot.userData.links].map(([name, link]) => [link, name]) : []);
         const motionTypes = new Map(robot.userData.joints ? [...robot.userData.joints.values()].map(joint => [joint.motion, joint.type]) : []);
@@ -1120,130 +1329,239 @@ export function createViewport(container, callbacks) {
         const volume = mesh => {
           if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
           const local = mesh.geometry.boundingBox;
-          return { mesh, link: mesh.userData.meshLink, box: local.clone().applyMatrix4(mesh.matrixWorld), obb: new OBB().fromBox3(local).applyMatrix4(mesh.matrixWorld) };
+          return { mesh, link: robotLinkFor(mesh, linkNames), box: local.clone().applyMatrix4(mesh.matrixWorld), obb: new OBB().fromBox3(local).applyMatrix4(mesh.matrixWorld) };
         };
         const belongsToRobot = mesh => {
           for (let parent = mesh; parent; parent = parent.parent) if (parent === robot) return true;
           return false;
         };
         scene.updateMatrixWorld(true);
-        const moving = [...movingMeshes].map(mesh => ({ mesh, link: mesh.userData.meshLink }));
-        const obstacles = [];
-        for (const object of objects.values()) object.traverse(node => {
-          if (node.isMesh && !node.userData.markerZone && isVisibleInHierarchy(node) && !movingMeshes.has(node)) obstacles.push({ ...volume(node), sameRobot: belongsToRobot(node) });
+        const robotMeshes = new Set(movingMeshes);
+        robot.traverse(mesh => {
+          if (!mesh.isMesh || mesh.userData.markerZone) return;
+          let owner = mesh.parent;
+          while (owner && owner !== robot && !owner.userData.instanceId) owner = owner.parent;
+          if (owner === robot) robotMeshes.add(mesh);
         });
-        for (const item of processViewport.collisionMeshes(operation.workpieceId)) obstacles.push(volume(item.mesh));
+        const moving = [...robotMeshes].map(mesh => ({ mesh, link: robotLinkFor(mesh, linkNames) }));
+        const obstacles = [];
+        const activePart = currentProcess?.workpieces?.find(part => part.id === operation.workpieceId);
+        const excludedWorkpieceInstances = new Set([operation.workpieceId, activePart?.instanceId, ...instances.filter(item => item.workpieceId && item.workpieceId === operation.workpieceId).map(item => item.id)].filter(Boolean));
+        for (const [instanceId, object] of objects) {
+          if (excludedWorkpieceInstances.has(instanceId)) continue;
+          object.traverse(node => {
+            if (node.isMesh && !node.userData.markerZone && isVisibleInHierarchy(node) && !robotMeshes.has(node)) obstacles.push({ ...volume(node), name: `${instances.find(instance => instance.id === instanceId)?.name || instanceId} / ${node.userData.meshLink || node.name || '网格'}`, sameRobot: belongsToRobot(node) });
+          });
+        }
+        for (const item of processViewport.collisionMeshes(operation.workpieceId)) obstacles.push({ ...volume(item.mesh), name: item.name });
+        const collisionPairs = new Set();
+        const collisionDetail = () => collisionPairs.size ? `（网格确认：${[...collisionPairs].join('；')}）` : '';
         const selfPairs = [];
         for (let first = 0; first < moving.length; first++) for (let second = first + 1; second < moving.length; second++) {
           if (kinematicJointDistance(moving[first].link, moving[second].link, linkParents) > 1) selfPairs.push([first, second]);
         }
+        const skipCollisionChecks = operation.ignorePlanningCollisions === true && !pointPreview;
         const clearanceAtCurrentPose = () => {
-          scene.updateMatrixWorld(true);
+          // Refresh the robot, including mounted tools and its external-axis ancestors.
+          // The static obstacle volumes were captured once at the start of this operation.
+          robot.updateWorldMatrix(true, true);
           const current = moving.map(item => volume(item.mesh));
           let clearance = Infinity;
           let collision = false;
-          const compare = (first, second, selfCollision = false) => {
+          const compare = (first, second) => {
+            if (prescribed && (!isVisibleInHierarchy(first.mesh) || !isVisibleInHierarchy(second.mesh))) return;
             const distance = aabbGap(first.box, second.box);
             clearance = Math.min(clearance, distance);
-            if (distance === 0 && first.obb.intersectsOBB(second.obb) && (!selfCollision || meshesIntersect(first.mesh, second.mesh))) collision = true;
+            if (distance === 0 && first.obb.intersectsOBB(second.obb) && meshesIntersect(first.mesh, second.mesh)) {
+              collision = true;
+              if (collisionPairs.size < 3) collisionPairs.add(`${first.link || '工具网格'} ↔ ${second.name || second.link || '机器人网格'}`);
+            }
           };
-          for (const item of current) for (const obstacle of obstacles) {
-            if (obstacle.sameRobot && kinematicJointDistance(item.link, obstacle.link, linkParents) <= 1) continue;
-            compare(item, obstacle);
+          for (const item of current) {
+            if (!movingMeshes.has(item.mesh)) continue;
+            for (const obstacle of obstacles) {
+              if (skipCollisionChecks && !obstacle.sameRobot) continue;
+              if (obstacle.sameRobot && kinematicJointDistance(item.link, obstacle.link, linkParents) <= 1) continue;
+              compare(item, obstacle);
+            }
           }
-          for (const [first, second] of selfPairs) compare(current[first], current[second], true);
+          for (const [first, second] of selfPairs) compare(current[first], current[second]);
           return { collision, clearance: Number.isFinite(clearance) ? clearance : 0.1 };
         };
+        if (prescribed?.initialLinks) this.setPlaybackLinks(new Map(Object.entries(prescribed.initialLinks)));
+        if (clearanceAtCurrentPose().collision) throw new Error(operation.name + ' 起始姿态干涉' + collisionDetail());
+        if (prescribed) {
+          if (initialPosition.distanceTo(new THREE.Vector3(...prescribed.initialPosition)) > 1e-5) throw new Error('起点 TCP 与工艺包标定不一致');
+          for (const [index, segment] of prescribed.segments.entries()) {
+            for (const values of segment) {
+              await checkpoint();
+              envelope.check(values);
+              for (const [axisIndex, axis] of axes.entries()) {
+                const value = values[axisIndex];
+                if (!Number.isFinite(value) || value < axis.lower || value > axis.upper) throw new Error(operation.name + ' 轴超限 ' + axis.name);
+                if (axis.type === 'prismatic') axis.motion.position.copy(axis.axis).multiplyScalar(value);
+                else axis.motion.quaternion.setFromAxisAngle(axis.axis, value);
+              }
+              if (clearanceAtCurrentPose().collision) throw new Error(operation.name + ' 第 ' + (index + 1) + ' 段干涉' + collisionDetail());
+            }
+            const expected = points[index]?.position || prescribed.initialPosition;
+            if (tool.getWorldPosition(new THREE.Vector3()).distanceTo(new THREE.Vector3(...expected)) > 1e-5) throw new Error('工艺包 TCP 与场景标定不一致');
+            for (const event of prescribed.linkEvents || []) {
+              if (event.index === index) this.setPlaybackLinks(new Map(Object.entries(event.links)));
+            }
+          }
+          return { ...prescribed, version: processTrajectoryVersion,
+            axes: axes.map(axis => ({ instanceId: axis.instanceId, jointName: axis.name, type: axis.type })),
+            flangeAxisSign: flangeAxisSign(operation, instances), flangeTargetZSign: targetZSign, flangeOrientation, tcpOrientation,
+            ignorePlanningCollisions: skipCollisionChecks, ignoreProcessLimits: operation.ignoreProcessLimits === true,
+            tcpToleranceDeg: operation.tcpToleranceDeg ?? strategyDefaults.tcpToleranceDeg,
+            tcpToolId: configuredTool.tcpToolId, tcpToolName: configuredTool.name };
+        }
         const assess = candidate => {
-          if (!candidate) return null;
+          if (!candidate || !envelope.allows(candidate.values)) return null;
           axes.forEach((axis, axisIndex) => {
             if (axis.type === 'prismatic') axis.motion.position.copy(axis.axis).multiplyScalar(candidate.values[axisIndex]);
             else axis.motion.quaternion.setFromAxisAngle(axis.axis, candidate.values[axisIndex]);
           });
           flangeFrame.updateWorldMatrix(true, false);
           const direction = new THREE.Vector3(0, 0, 1).transformDirection(flangeFrame.matrixWorld);
-          const flangeTilt = flangeWorldTilt(direction, targetZSign);
-          return { ...candidate, angularError: motionType === 'handling' ? flangeTilt : candidate.angularError, flangeTilt };
+          tool.updateWorldMatrix(true, false);
+          const flangeTilt = orientationDeviation(direction, flangeOrientation.angleDeg);
+          const tcpTilt = orientationDeviation(new THREE.Vector3(0, 0, 1).transformDirection(tool.matrixWorld), tcpOrientation.angleDeg);
+          return { ...candidate, angularError: motionType === 'handling' ? poseLimits.flangeTilt < Math.PI ? flangeTilt : 0 : candidate.angularError, flangeTilt, tcpTilt };
         };
-        for (let index = 0; index < points.length; index++) {
+        for (let index = 0; index < (operation.type === 'home' && !pointPreview ? 0 : points.length); index++) {
+          await checkpoint();
+          collisionPairs.clear();
           const pointNumber = (points[index].sourceIndex ?? index) + 1;
-          const transit = operation.type !== 'camera' && operation.type !== 'waiting' && isTransitPoint(points[index]);
+          const transit = !libraryCutting && operation.type !== 'camera' && operation.type !== 'waiting' && isTransitPoint(points[index]);
           const previousValues = index ? axes.map(axis => axis.value) : start;
+          // Solve material points from the actual traced predecessor, not from
+          // independently selected endpoint branches in this preliminary pass.
+          if (!pointPreview && libraryCutting && index > 0 && cuttingSegmentMode(points[index - 1], points[index]) === 'process') {
+            trajectory.push([...previousValues]);
+            tcpPositions.push([...points[index].position]);
+            tcpFrames.push([...points[index].tcpQuaternion]);
+            continue;
+          }
           if (operation.type === 'waiting') for (const lock of waitLocks) {
             axes[lock.index].value = lock.target;
             axes[lock.index].lower = lock.target;
             axes[lock.index].upper = lock.target;
           }
-          const targetOrientation = points[index].tcpQuaternion ? new THREE.Quaternion().fromArray(points[index].tcpQuaternion) : null;
-          const options = operation.type === 'waiting' ? {} : targetOrientation ? { preferredDirection: new THREE.Vector3(0, 0, 1).applyQuaternion(targetOrientation).toArray(), preferredY: new THREE.Vector3(0, 1, 0).applyQuaternion(targetOrientation).toArray(), orientationFrame: tool, orientationWeight: 0.8, orientationIterations: 90 } : { preferredDirection, orientationFrame: flangeFrame, orientationWeight: 0.8, orientationIterations: index === 0 ? 60 : 40 };
-          const acceptable = candidate => candidate && candidate.angularError <= poseLimits.tcpTolerance && candidate.flangeTilt <= poseLimits.flangeTilt;
-          const score = candidate => candidate ? (candidate.angularError > poseLimits.tcpTolerance ? 100 : 0) + (candidate.flangeTilt > poseLimits.flangeTilt ? 100 : 0) + candidate.angularError + 0.15 * Math.hypot(...candidate.values.map((value, axisIndex) => value - previousValues[axisIndex])) : Infinity;
+          const targetOrientation = !operation.ignoreProcessLimits && points[index].tcpQuaternion ? new THREE.Quaternion().fromArray(points[index].tcpQuaternion) : null;
+          const options = operation.type === 'waiting' ? {} : targetOrientation ? { tolerance: libraryCutting ? 0.0005 : 0.002, preferredDirection: new THREE.Vector3(0, 0, 1).applyQuaternion(targetOrientation).toArray(), ...(!points[index].freeRoll ? { preferredY: new THREE.Vector3(0, 1, 0).applyQuaternion(targetOrientation).toArray() } : {}), orientationFrame: tool, orientationWeight: 0.8, orientationIterations: 90 } : searchConstraint ? { orientationFrame: searchConstraint.frame, orientationWeight: 0.8, orientationIterations: index === 0 ? 60 : 40 } : {};
+          if (motionType === 'camera' && robot.userData.asset?.id === HANDLING_GANTRY_ASSET_ID && options.preferredDirection) {
+            const baseDirection = new THREE.Vector3(0, 0, 1).transformDirection(robot.matrixWorld);
+            const currentDirection = new THREE.Vector3(0, 0, 1).transformDirection(tool.matrixWorld);
+            const minimumError = Math.abs(Math.acos(THREE.MathUtils.clamp(currentDirection.dot(baseDirection), -1, 1)) - Math.acos(THREE.MathUtils.clamp(new THREE.Vector3(...options.preferredDirection).dot(baseDirection), -1, 1)));
+            if (minimumError > poseLimits.tcpTolerance) throw new Error(`${operation.name} 的相机 TCP 安装朝向无法由 XYZ＋绕 Z 桁架实现，成像方向最小误差 ${(minimumError * 180 / Math.PI).toFixed(1)}°；请在场景搭建中修正相机 TCP 朝向`);
+          }
+          const acceptable = candidate => candidate && candidate.angularError <= poseLimits.tcpTolerance && candidate.flangeTilt <= poseLimits.flangeTilt && candidate.tcpTilt <= poseLimits.tcpTilt;
+          const continuousValues = values => values.map((value, axisIndex) => {
+            const axis = axes[axisIndex];
+            if (axis.type === 'prismatic') return value;
+            return [-1, 0, 1].map(turns => value + turns * Math.PI * 2).filter(equivalent => equivalent >= axis.lower && equivalent <= axis.upper).sort((first, second) => Math.abs(first - previousValues[axisIndex]) - Math.abs(second - previousValues[axisIndex]))[0] ?? value;
+          });
+          const jointCost = values => {
+            const continuous = continuousValues(values);
+            const travel = Math.hypot(...continuous.map((value, axisIndex) => (value - previousValues[axisIndex]) / Math.max(axes[axisIndex].upper - axes[axisIndex].lower, 0.001)));
+            const limitPenalty = continuous.reduce((total, value, axisIndex) => {
+              const axis = axes[axisIndex];
+              const margin = Math.min(value - axis.lower, axis.upper - value) / Math.max(axis.upper - axis.lower, 0.001);
+              return total + Math.max(0, 0.05 - margin);
+            }, 0);
+            return travel + limitPenalty;
+          };
+          const setSeed = values => axes.forEach((axis, axisIndex) => { axis.value = values[axisIndex]; });
           let result = null;
           if (transit) {
-            let bestClearance = -Infinity;
             let bestScore = -Infinity;
             let solvedPosition = false;
             let acceptedTilt = false;
+            let rejectedOrientation = null;
             let blockedByCollision = false;
             let blockedByClearance = false;
-            for (const target of transitWaypointTargets(points[index].position)) {
-              axes.forEach((axis, axisIndex) => { axis.value = previousValues[axisIndex]; });
-              const candidate = assess(solvePositionIK(axes, tool, target, { preferredDirection, orientationFrame: flangeFrame, orientationWeight: 0.9, orientationIterations: 70, tolerance: 0.03 }));
-              if (!candidate) continue;
-              solvedPosition = true;
-              if (candidate.flangeTilt > poseLimits.flangeTilt) continue;
-              acceptedTilt = true;
-              tool.updateWorldMatrix(true, false);
-              const actualPosition = tool.getWorldPosition(new THREE.Vector3());
-              const { collision, clearance } = clearanceAtCurrentPose();
-              if (collision) { blockedByCollision = true; continue; }
-              if (clearance * 1000 < safeDistanceMm) { blockedByClearance = true; continue; }
-              const deviation = actualPosition.distanceTo(new THREE.Vector3(...points[index].position));
-              const cappedClearance = Math.min(clearance, 0.1);
-              const scoreValue = cappedClearance * planningWeight - deviation * 2 - candidate.flangeTilt * 0.2 - Math.hypot(...candidate.values.map((value, axisIndex) => value - previousValues[axisIndex])) * 0.02;
-              const preferred = motionType === 'handling' ? scoreValue > bestScore : cappedClearance > bestClearance + 0.001 || Math.abs(cappedClearance - bestClearance) <= 0.001 && scoreValue > bestScore;
-              if (preferred) {
-                result = candidate;
-                bestClearance = cappedClearance;
-                bestScore = scoreValue;
+            const targets = transitWaypointTargets(points[index].position);
+            const seeds = ikSearchSeeds(axes, previousValues, 18);
+            for (let pass = 0; pass < 2 && !result; pass++) {
+              for (const target of targets) for (const seed of pass ? seeds.slice(4) : seeds.slice(0, 4)) {
+                await checkpoint();
+                setSeed(seed);
+                const candidate = assess(solvePositionIK(axes, tool, target, searchOptions(0, { tolerance: 0.03 })));
+                if (!candidate) continue;
+                solvedPosition = true;
+                if (candidate.flangeTilt > poseLimits.flangeTilt) { rejectedOrientation ||= `法兰目标夹角偏差 ${(candidate.flangeTilt * 180 / Math.PI).toFixed(1)}°，限值 ${flangeOrientation.toleranceDeg}°`; continue; }
+                if (candidate.tcpTilt > poseLimits.tcpTilt) { rejectedOrientation ||= `TCP 目标夹角偏差 ${(candidate.tcpTilt * 180 / Math.PI).toFixed(1)}°，限值 ${tcpOrientation.toleranceDeg}°`; continue; }
+                acceptedTilt = true;
+                tool.updateWorldMatrix(true, false);
+                const actualPosition = tool.getWorldPosition(new THREE.Vector3());
+                const { collision, clearance } = clearanceAtCurrentPose();
+                if (collision) { blockedByCollision = true; continue; }
+                if (!skipCollisionChecks && clearance * 1000 < safeDistanceMm) { blockedByClearance = true; continue; }
+                const deviation = actualPosition.distanceTo(new THREE.Vector3(...points[index].position));
+                const cappedClearance = Math.min(clearance, 0.1);
+                const scoreValue = cappedClearance * planningWeight - deviation * 2 - (poseLimits.flangeTilt < Math.PI ? candidate.flangeTilt * 0.2 : 0) - jointCost(candidate.values) * 0.1;
+                if (scoreValue > bestScore) {
+                  result = candidate;
+                  bestScore = scoreValue;
+                }
               }
             }
             if (!result && solvedPosition) {
-              if (!acceptedTilt) throw new Error(`${operation.name} 第 ${pointNumber} 个过渡点位的法兰朝向超过 ${(poseLimits.flangeTilt * 180 / Math.PI).toFixed(0)}° 限制`);
-              if (blockedByCollision) throw new Error(`${operation.name} 第 ${pointNumber} 个过渡点位的机器人本体或工具头与场景干涉，候选姿态均被碰撞检测排除`);
+              if (!acceptedTilt) throw new Error(`${operation.name} 第 ${pointNumber} 个过渡点位${rejectedOrientation || '朝向'}超限`);
+              if (blockedByCollision) throw new Error(`${operation.name} 第 ${pointNumber} 个过渡点位的机器人本体或工具头与场景干涉，候选姿态均被碰撞检测排除${collisionDetail()}`);
               if (blockedByClearance) throw new Error(`${operation.name} 第 ${pointNumber} 个过渡点位的最近距离不足 ${safeDistanceMm} mm`);
             }
           } else {
-            result = assess(solvePositionIK(axes, tool, points[index].position, options));
-            if (!result && motionType === 'handling') result = assess(solvePositionIK(axes, tool, points[index].position, { maxIterations: 240 }));
-            if (!acceptable(result)) {
-              const seed = axes.map(axis => axis.value);
-              for (let attempt = 0; attempt < (motionType === 'handling' ? 12 : 5) && !acceptable(result); attempt++) {
-                axes.forEach((axis, axisIndex) => { axis.value = Math.max(axis.lower, Math.min(axis.upper, seed[axisIndex] + (Math.random() - 0.5) * (axis.upper - axis.lower) * 0.5)); });
-                let candidate = assess(solvePositionIK(axes, tool, points[index].position, { ...options, orientationIterations: 60 }));
-                if (!candidate && motionType === 'handling') candidate = assess(solvePositionIK(axes, tool, points[index].position, { maxIterations: 240 }));
-                if (score(candidate) < score(result)) result = candidate;
+            let bestScore = Infinity;
+            let rejected = null;
+            let blockedByCollision = false;
+            const priorGoals = index === 0 ? targetSeedValues.map(values => axes.map(axis => values[`${axis.instanceId}:${axis.name}`])).filter(envelope.allows) : [];
+            const seeds = [...priorGoals, ...ikSearchSeeds(axes, previousValues, motionType === 'handling' ? 22 : 18)];
+            for (let attempt = 0; attempt < seeds.length; attempt++) {
+              await checkpoint();
+              setSeed(seeds[attempt]);
+              const attemptOptions = targetOrientation || operation.type === 'waiting' ? options : searchOptions(attempt % 4 * Math.PI / 2, options);
+              let candidate = assess(solvePositionIK(axes, tool, points[index].position, attempt ? { ...attemptOptions, orientationIterations: 70, maxIterations: 220 } : attemptOptions));
+              if (!candidate && motionType === 'handling') candidate = assess(solvePositionIK(axes, tool, points[index].position, { maxIterations: 240 }));
+              if (!candidate) continue;
+              if (!acceptable(candidate)) {
+                if (!rejected || candidate.angularError + candidate.flangeTilt < rejected.angularError + rejected.flangeTilt) rejected = candidate;
+                continue;
               }
+              const { collision, clearance } = clearanceAtCurrentPose();
+              if (collision && !pointPreview) { blockedByCollision = true; continue; }
+              const scoreValue = jointCost(candidate.values) + candidate.angularError * 0.3 + (poseLimits.flangeTilt < Math.PI ? candidate.flangeTilt * 0.15 : 0) - Math.min(clearance, 0.1) * planningWeight;
+              if (scoreValue < bestScore) { result = { ...candidate, preserveTurns: attempt < priorGoals.length }; bestScore = scoreValue; }
+              if (attempt < priorGoals.length && result) break;
+              if (attempt >= 3 && result) break;
             }
+            if (!result && rejected) result = rejected;
+            if (!result && blockedByCollision) throw new Error(`${operation.name} 第 ${pointNumber} 个点位的机器人本体或工具头与场景干涉，候选姿态均被碰撞检测排除${collisionDetail()}`);
           }
           if (!result) throw new Error(`${operation.name} 第 ${pointNumber} 个${transit ? '过渡' : '工艺'}点位无法逆解（位置误差须小于 ${transit ? '30' : '2'} mm）`);
-          if (!transit && (operation.type === 'cutting' || operation.type === 'camera') && result.angularError > poseLimits.tcpTolerance) throw new Error(`${operation.name} 第 ${pointNumber} 个点位 TCP 姿态误差 ${(result.angularError * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(poseLimits.tcpTolerance * 180 / Math.PI).toFixed(0)}°`);
-          if (result.flangeTilt > poseLimits.flangeTilt) throw new Error(`${operation.name} 第 ${pointNumber} 个点位法兰相对世界 ${targetZSign > 0 ? '+Z' : '-Z'} 的偏角 ${(result.flangeTilt * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(poseLimits.flangeTilt * 180 / Math.PI).toFixed(0)}°`);
+          if (!transit && (strategyDefaults.enforceFullPose ?? (operation.type === 'cutting' || operation.type === 'camera')) && result.angularError > poseLimits.tcpTolerance) throw new Error(`${operation.name} 第 ${pointNumber} 个点位 TCP 姿态误差 ${(result.angularError * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(poseLimits.tcpTolerance * 180 / Math.PI).toFixed(0)}°`);
+          if (result.flangeTilt > poseLimits.flangeTilt) throw new Error(`${operation.name} 第 ${pointNumber} 个点位法兰与世界 −Z 的夹角偏离目标 ${(result.flangeTilt * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(poseLimits.flangeTilt * 180 / Math.PI).toFixed(0)}°`);
+          if (result.tcpTilt > poseLimits.tcpTilt) throw new Error(`${operation.name} 第 ${pointNumber} 个点位 TCP 与世界 −Z 的夹角偏离目标 ${(result.tcpTilt * 180 / Math.PI).toFixed(1)}°，超过设置的 ${(poseLimits.tcpTilt * 180 / Math.PI).toFixed(0)}°`);
           maxTiltRadians = Math.max(maxTiltRadians, result.flangeTilt);
           axes.forEach((axis, axisIndex) => {
             const value = result.values[axisIndex];
-            const equivalents = axis.type === 'prismatic' ? [value] : [-1, 0, 1].map(turns => value + turns * Math.PI * 2).filter(candidate => candidate >= axis.lower && candidate <= axis.upper);
+            const equivalents = axis.type === 'prismatic' || result.preserveTurns ? [value] : [-1, 0, 1].map(turns => value + turns * Math.PI * 2).filter(candidate => candidate >= axis.lower && candidate <= axis.upper);
             axis.value = equivalents.sort((first, second) => Math.abs(first - previousValues[axisIndex]) - Math.abs(second - previousValues[axisIndex]))[0] ?? value;
             if (axis.type === 'prismatic') axis.motion.position.copy(axis.axis).multiplyScalar(axis.value);
             else axis.motion.quaternion.setFromAxisAngle(axis.axis, axis.value);
           });
           tool.updateWorldMatrix(true, false);
-          if (clearanceAtCurrentPose().collision) throw new Error(`${operation.name} 第 ${pointNumber} 个点位的机器人本体或工具头与场景干涉，请调整点位或姿态`);
+          envelope.check(axes.map(axis => axis.value));
+          if (libraryCutting && targetOrientation && tool.getWorldQuaternion(new THREE.Quaternion()).angleTo(targetOrientation) > poseLimits.tcpTolerance) throw new Error(`${operation.name} 第 ${pointNumber} 个点位的完整 TCP 姿态超出工艺目标误差`);
+          if (!pointPreview && clearanceAtCurrentPose().collision) throw new Error(`${operation.name} 第 ${pointNumber} 个点位的机器人本体或工具头与场景干涉，请调整点位或姿态${collisionDetail()}`);
           tcpFrames.push(tool.getWorldQuaternion(new THREE.Quaternion()).toArray());
           tcpPositions.push(tool.getWorldPosition(new THREE.Vector3()).toArray());
           trajectory.push(axes.map(axis => axis.value));
           for (const lock of waitLocks) { axes[lock.index].lower = lock.lower; axes[lock.index].upper = lock.upper; }
         }
+        if (pointPreview) return { axes: axes.map(axis => ({ instanceId: axis.instanceId, jointName: axis.name, type: axis.type })), points: trajectory, tcpPositions, tcpFrames, collision: clearanceAtCurrentPose().collision };
         const applyPose = values => {
           axes.forEach((axis, axisIndex) => {
             axis.value = values[axisIndex];
@@ -1253,45 +1571,50 @@ export function createViewport(container, callbacks) {
           tool.updateWorldMatrix(true, false);
           flangeFrame.updateWorldMatrix(true, false);
         };
-        const inspectPose = (values, tiltLimit) => {
+        const inspectPose = (values, enforceOrientation = true) => {
+          if (!envelope.allows(values)) return null;
           applyPose(values);
-          const tilt = flangeWorldTilt(new THREE.Vector3(0, 0, 1).transformDirection(flangeFrame.matrixWorld), targetZSign);
-          if (tilt > tiltLimit || clearanceAtCurrentPose().collision) return null;
-          if (tiltLimit < Math.PI) maxTiltRadians = Math.max(maxTiltRadians, tilt);
+          const tilt = orientationDeviation(new THREE.Vector3(0, 0, 1).transformDirection(flangeFrame.matrixWorld), flangeOrientation.angleDeg);
+          const tcpTilt = orientationDeviation(new THREE.Vector3(0, 0, 1).transformDirection(tool.matrixWorld), tcpOrientation.angleDeg);
+          if (enforceOrientation && (tilt > poseLimits.flangeTilt || tcpTilt > poseLimits.tcpTilt) || clearanceAtCurrentPose().collision) return null;
+          if (enforceOrientation) maxTiltRadians = Math.max(maxTiltRadians, tilt);
           return tool.getWorldPosition(new THREE.Vector3()).toArray();
         };
-        const sampleLeg = (from, to, tiltLimit) => {
+        const sampleLeg = async (from, to, enforceOrientation) => {
           const samples = jointInterpolation(from, to, axes);
           const positions = [];
           for (const values of samples) {
-            const position = inspectPose(values, tiltLimit);
+            await checkpoint();
+            const position = inspectPose(values, enforceOrientation);
             if (!position) return null;
             positions.push(position);
           }
           return { samples, positions };
         };
-        const safeLeg = (from, to, tiltLimit) => {
-          const direct = sampleLeg(from, to, tiltLimit);
+        const safeLeg = async (from, to, enforceOrientation) => {
+          const direct = await sampleLeg(from, to, enforceOrientation);
           if (direct) return direct;
-          const ranges = axes.map(axis => [axis.lower, axis.upper]);
+          const ranges = envelope.limits;
           try {
-            const route = planRrtConnect(from, to, ranges, values => Boolean(inspectPose(values, tiltLimit)), { maxIterations: 1800, step: 0.05 });
+            const route = await planRrtConnectAsync(from, to, ranges, values => Boolean(inspectPose(values, enforceOrientation)), { signal, checkpoint, maxIterations: 3000, step: 0.05, project: envelope.project, random: planningRandom([...from, ...to]) });
             const samples = [];
             const positions = [];
             for (let step = 1; step < route.length; step++) {
-              const leg = sampleLeg(route[step - 1], route[step], tiltLimit);
+              const leg = await sampleLeg(route[step - 1], route[step], enforceOrientation);
               if (!leg) return null;
               samples.push(...leg.samples);
               positions.push(...leg.positions);
             }
             return { samples, positions };
-          } catch { return null; }
+          } catch (error) { if (error.name === 'AbortError') throw error; return null; }
         };
-        const solveLift = (seed, target) => {
-          for (let attempt = 0; attempt < 5; attempt++) {
-            axes.forEach((axis, axisIndex) => { axis.value = attempt ? Math.max(axis.lower, Math.min(axis.upper, seed[axisIndex] + (Math.random() - 0.5) * 0.35)) : seed[axisIndex]; });
-            const result = assess(solvePositionIK(axes, tool, target, { preferredDirection, orientationFrame: flangeFrame, orientationWeight: 0.9, orientationIterations: 70, tolerance: 0.025 }));
-            if (result && result.flangeTilt <= poseLimits.flangeTilt && !clearanceAtCurrentPose().collision) return result.values;
+        const solveLift = async (seed, target, enforceOrientation) => {
+          const seeds = ikSearchSeeds(axes, seed, 18);
+          for (const values of seeds) {
+            await checkpoint();
+            axes.forEach((axis, axisIndex) => { axis.value = values[axisIndex]; });
+            const result = assess(solvePositionIK(axes, tool, target, searchOptions(0, { tolerance: 0.025 })));
+            if (result && (!enforceOrientation || result.flangeTilt <= poseLimits.flangeTilt && result.tcpTilt <= poseLimits.tcpTilt) && !clearanceAtCurrentPose().collision) return result.values;
           }
           return null;
         };
@@ -1300,9 +1623,10 @@ export function createViewport(container, callbacks) {
           return alternative && Math.hypot(...alternative.map((value, axisIndex) => value - current[axisIndex])) < Math.hypot(...goal.map((value, axisIndex) => value - current[axisIndex])) ? alternative : goal;
         };
         const segmentTcpPositions = [];
-        const planTransit = (fromValues, targetValues, fromPosition, targetPosition, tiltLimit, allowLift, preserveGoal = false) => {
+        const planTransit = async (fromValues, targetValues, fromPosition, targetPosition, enforceOrientation, allowLift, preserveGoal = false) => {
+          if (enforceOrientation && !inspectPose(fromValues, true)) return null;
           const directGoal = preserveGoal ? targetValues : alignSixthAxis(targetValues, fromValues);
-          const direct = sampleLeg(fromValues, directGoal, tiltLimit);
+          const direct = await sampleLeg(fromValues, directGoal, enforceOrientation);
           const wristJump = axes.some((axis, axisIndex) => /(?:joint[_-]?[456]|axis[_-]?[456]|j[456])$/i.test(axis.name) && Math.abs(directGoal[axisIndex] - fromValues[axisIndex]) > Math.PI * 0.8);
           if (direct && !wristJump) return { ...direct, goal: directGoal };
           if (allowLift) for (const lift of [0.15, 0.3, 0.5, 0.75]) {
@@ -1312,15 +1636,15 @@ export function createViewport(container, callbacks) {
             const positions = [];
             let valid = true;
             for (let waypoint = 0; waypoint < via.length; waypoint++) {
-              const values = solveLift(current, via[waypoint]);
-              const leg = values && safeLeg(current, values, tiltLimit);
+              const values = await solveLift(current, via[waypoint], enforceOrientation);
+              const leg = values && await safeLeg(current, values, enforceOrientation);
               if (!leg) { valid = false; break; }
               samples.push(...leg.samples);
               positions.push(...leg.positions);
               current = values;
               if (waypoint === 0) {
                 const unwound = sixthAxisUnwind(current, axes);
-                const release = unwound && sampleLeg(current, unwound, tiltLimit);
+                const release = unwound && await sampleLeg(current, unwound, enforceOrientation);
                 if (release) {
                   samples.push(...release.samples);
                   positions.push(...release.positions);
@@ -1330,22 +1654,23 @@ export function createViewport(container, callbacks) {
             }
             if (!valid) continue;
             const goal = preserveGoal ? targetValues : alignSixthAxis(targetValues, current);
-            const finalLeg = safeLeg(current, goal, tiltLimit);
+            const finalLeg = await safeLeg(current, goal, enforceOrientation);
             if (!finalLeg) continue;
             samples.push(...finalLeg.samples);
             positions.push(...finalLeg.positions);
             return { samples, positions, goal };
           }
           if (direct && !wristJump) return { ...direct, goal: directGoal };
-          const fallback = safeLeg(fromValues, directGoal, tiltLimit);
+          const fallback = await safeLeg(fromValues, directGoal, enforceOrientation);
           return fallback && !wristJump ? { ...fallback, goal: directGoal } : null;
         };
         if (operation.type === 'home') {
           const homeGoal = axes.map(axis => Number(instances.find(item => item.id === axis.instanceId)?.jointValues?.[axis.name] || 0));
+          envelope.check(homeGoal);
           const homePosition = (() => { applyPose(homeGoal); return tool.getWorldPosition(new THREE.Vector3()).toArray(); })();
           applyPose(start);
-          const route = planTransit(start, homeGoal, initialPosition.toArray(), homePosition, Math.PI, true, true);
-          if (!route) throw new Error(`${operation.name} 返回 HOME 的机械臂本体避障规划失败，请调整场景 HOME 轴值或障碍物`);
+          const route = await planTransit(start, homeGoal, initialPosition.toArray(), homePosition, true, true, true);
+          if (!route) throw new Error(`${operation.name} 返回 HOME 的${routeFailure}规划失败，请检查 HOME 轴值、夹角设置及障碍物`);
           trajectory.push(route.goal);
           segments[0] = route.samples;
           segmentTcpPositions[0] = route.positions;
@@ -1354,13 +1679,53 @@ export function createViewport(container, callbacks) {
           tcpFrames.push(tool.getWorldQuaternion(new THREE.Quaternion()).toArray());
         }
         for (let index = operation.type === 'home' ? points.length : 0; index < points.length; index++) {
+          await checkpoint();
           const fromValues = index ? trajectory[index - 1] : start;
           const fromPosition = index ? tcpPositions[index - 1] : initialPosition.toArray();
-          const transit = motionType === 'handling' || isTransitPoint(points[index]) || index > 0 && isTransitPoint(points[index - 1]);
+          const librarySegment = libraryCutting ? cuttingSegmentMode(points[index - 1], points[index]) : null;
+          if (librarySegment === 'process') {
+            let traced;
+            try {
+              traced = await traceCartesianSegment(points[index - 1], points[index], fromValues, axes, {
+                angularTolerance: poseLimits.tcpTolerance,
+                yieldControl: checkpoint,
+                solve: (target, seed) => {
+                  axes.forEach((axis, axisIndex) => { axis.value = seed[axisIndex]; });
+                  const quaternion = new THREE.Quaternion().fromArray(target.quaternion);
+                  return assess(solvePositionIK(axes, tool, target.position, {
+                    tolerance: 0.0005, maxIterations: 240, localStep: true, orientationFrame: tool,
+                    preferredDirection: new THREE.Vector3(0, 0, 1).applyQuaternion(quaternion).toArray(),
+                    preferredY: new THREE.Vector3(0, 1, 0).applyQuaternion(quaternion).toArray(),
+                  }));
+                },
+                inspect: values => {
+                  const position = inspectPose(values, true);
+                  return position && { position, quaternion: tool.getWorldQuaternion(new THREE.Quaternion()).toArray() };
+                },
+              });
+            } catch (error) {
+              if (error.name === 'AbortError') throw error;
+              throw new Error(`${operation.name} 第 ${(points[index - 1].sourceIndex ?? index - 1) + 1}→${(points[index].sourceIndex ?? index) + 1} 工艺路径：${error.message}`);
+            }
+            segments[index] = traced.samples;
+            segmentTcpPositions[index] = traced.positions;
+            trajectory[index] = traced.goal;
+            applyPose(traced.goal);
+            tcpPositions[index] = tool.getWorldPosition(new THREE.Vector3()).toArray();
+            tcpFrames[index] = tool.getWorldQuaternion(new THREE.Quaternion()).toArray();
+            continue;
+          }
+          if (motionType === 'cutting' && index > 0 && !isTransitPoint(points[index]) && !isTransitPoint(points[index - 1])) {
+            const cuttingLeg = await sampleLeg(fromValues, trajectory[index], true);
+            if (!cuttingLeg) throw new Error(`${operation.name} 第 ${index}→${index + 1} 切割点之间的${routeFailure}检查失败`);
+            segments[index] = cuttingLeg.samples;
+            segmentTcpPositions[index] = cuttingLeg.positions;
+            continue;
+          }
+          const transit = usesSingleAxisMotion(axes) || librarySegment === 'rrt' || motionType === 'handling' || isTransitPoint(points[index]) || index > 0 && isTransitPoint(points[index - 1]);
           if (!transit) continue;
-          const tiltLimit = index === 0 ? Math.PI : poseLimits.flangeTilt;
-          const route = planTransit(fromValues, trajectory[index], fromPosition, tcpPositions[index], tiltLimit, true);
-          if (!route) throw new Error(`${operation.name} 第 ${index || 'HOME'}→${index + 1} 点的机械臂本体避障或法兰姿态规划失败，请调整安全高度、工艺点或姿态约束`);
+          const route = await planTransit(fromValues, trajectory[index], fromPosition, tcpPositions[index], index > 0, true, libraryCutting);
+          if (!route) throw new Error(`${operation.name} 第 ${index || 'HOME'}→${index + 1} 点的机械臂${index ? routeFailure : '避障'}规划失败，请调整安全高度、工艺点或场景障碍物`);
           segments[index] = route.samples;
           segmentTcpPositions[index] = route.positions;
           trajectory[index] = route.goal;
@@ -1374,27 +1739,32 @@ export function createViewport(container, callbacks) {
         const home = shouldReturnHome ? axes.map(axis => Number(instances.find(item => item.id === axis.instanceId)?.jointValues?.[axis.name] || 0)) : null;
         let homeDistanceMm = 0;
         if (home) {
+          envelope.check(home);
           applyPose(home);
           const homePosition = tool.getWorldPosition(new THREE.Vector3()).toArray();
-          const homeRoute = planTransit(trajectory.at(-1), home, tcpPositions.at(-1), homePosition, Math.PI, true, true);
-          if (!homeRoute) throw new Error(`${operation.name} 返回 HOME 的机械臂本体避障规划失败，请调整 HOME 轴值或工艺点位`);
+          const homeRoute = await planTransit(trajectory.at(-1), home, tcpPositions.at(-1), homePosition, false, true, true);
+          if (!homeRoute) throw new Error(`${operation.name} 返回 HOME 的避障规划失败，请检查 HOME 轴值、障碍物及工艺点位`);
           segments[points.length] = homeRoute.samples;
           segmentTcpPositions[points.length] = homeRoute.positions;
           homeDistanceMm = homeRoute.positions.reduce((total, position, index) => total + new THREE.Vector3(...position).distanceTo(new THREE.Vector3(...(index ? homeRoute.positions[index - 1] : tcpPositions.at(-1)))) * 1000, 0);
         }
-        return { version: processTrajectoryVersion, axes: axes.map(axis => ({ instanceId: axis.instanceId, jointName: axis.name, type: axis.type })), start, home, retractValues, retractPosition, homeDistanceMm, maxTiltDeg: maxTiltRadians * 180 / Math.PI, flangeAxisSign: flangeAxisSign(operation, instances), flangeTargetZSign: targetZSign, initialDistanceMm: initialPosition.distanceTo(new THREE.Vector3(...tcpPositions[0])) * 1000, points: trajectory, segments, segmentTcpPositions, tcpFrames, tcpPositions, tcpToolId: configuredTool.tcpToolId, tcpToolName: configuredTool.name };
+        return { version: processTrajectoryVersion, axes: axes.map(axis => ({ instanceId: axis.instanceId, jointName: axis.name, type: axis.type, ...(axis.motionPolicy ? { motionPolicy: axis.motionPolicy } : {}) })), start, home, retractValues, retractPosition, homeDistanceMm, maxTiltDeg: maxTiltRadians * 180 / Math.PI, flangeAxisSign: flangeAxisSign(operation, instances), flangeTargetZSign: targetZSign, flangeOrientation, tcpOrientation, ignorePlanningCollisions: skipCollisionChecks, ignoreProcessLimits: operation.ignoreProcessLimits === true, tcpToleranceDeg: operation.tcpToleranceDeg ?? strategyDefaults.tcpToleranceDeg, initialPosition: initialPosition.toArray(), initialDistanceMm: initialPosition.distanceTo(new THREE.Vector3(...tcpPositions[0])) * 1000, points: trajectory, segments, segmentTcpPositions, tcpFrames, tcpPositions, tcpToolId: configuredTool.tcpToolId, tcpToolName: configuredTool.name };
       } finally {
         tool.removeFromParent();
         flangeFrame.removeFromParent();
         this.setInstances(instances);
       }
     },
-    inspectProcessTrajectories(process, trajectories) {
+    async inspectProcessTrajectories(process, trajectories, { signal } = {}) {
+      const checkpoint = planningCheckpoint(signal);
+      throwIfPlanningAborted(signal);
+      if (!processMode) processViewport.update(process);
       const results = { checkedSamples: 0, candidates: [] };
       const collision = collisionSettings(process);
       const sceneInflation = collision.sceneInflationMm / 1000;
       const toolInflation = collision.toolInflationMm / 1000;
       const seen = new Set();
+      const toolLinks = new Map();
       const virtualPositions = new Map(process.workpieces.map(item => [item.id, [...item.position]]));
       const bounds = mesh => {
         if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
@@ -1408,12 +1778,15 @@ export function createViewport(container, callbacks) {
       };
       try {
         for (const operation of process.operations) {
+          await checkpoint();
           const trajectory = trajectories[operation.id];
           const robot = objects.get(operation.robotId);
           if (!trajectory?.points?.length || !robot) continue;
           const system = operationSystem(operation);
           if (!system) continue;
           this.setInstances(instances);
+          this.setPlaybackLinks(toolLinks);
+          if (trajectory.initialLinks) this.setPlaybackLinks(exchangeCandidates(trajectory.initialLinks));
           for (const [id, position] of virtualPositions) processViewport.setWorkpiecePosition(id, position);
           const moving = [];
           const movingLinks = new Set(system.linkNames);
@@ -1449,11 +1822,14 @@ export function createViewport(container, callbacks) {
           }
           const selfPairs = [];
           for (let first = 0; first < moving.length; first++) for (let second = first + 1; second < moving.length; second++) {
-            if (kinematicJointDistance(moving[first].userData.meshLink, moving[second].userData.meshLink, linkParents) > 1) selfPairs.push([moving[first], moving[second]]);
+            if (kinematicJointDistance(robotLinkFor(moving[first], linkNames), robotLinkFor(moving[second], linkNames), linkParents) > 1) selfPairs.push([moving[first], moving[second]]);
           }
           const targets = [];
           const targetMeshes = new Set();
+          const activePart = process.workpieces?.find(part => part.id === operation.workpieceId);
+          const excludedWorkpieceInstances = new Set([operation.workpieceId, activePart?.instanceId, ...instances.filter(item => item.workpieceId && item.workpieceId === operation.workpieceId).map(item => item.id)].filter(Boolean));
           for (const [id, object] of objects) {
+            if (excludedWorkpieceInstances.has(id)) continue;
             object.traverse(node => {
               if (!node.isMesh || node.userData.markerZone || !isVisibleInHierarchy(node) || moving.includes(node) || targetMeshes.has(node)) return;
               targetMeshes.add(node);
@@ -1463,8 +1839,8 @@ export function createViewport(container, callbacks) {
           targets.push(...processViewport.collisionMeshes(operation.workpieceId));
           const interferenceZones = instances.filter(instance => instance.assetId === MARKER_ASSET_ID && instance.markerType === 'interference').map(instance => ({ id: instance.id, object: objects.get(instance.id), box: objects.get(instance.id) ? new THREE.Box3().setFromObject(objects.get(instance.id)) : null })).filter(zone => zone.box && !zone.box.isEmpty());
           const occupiedInterferenceZones = new Set();
-          const path = trajectory.points.flatMap((values, index) => (trajectory.segments?.[index]?.length ? trajectory.segments[index] : [values]).map((sample, sampleIndex) => ({ values: sample, label: trajectory.segments?.[index]?.length ? `第 ${index + 1} 点过渡 ${sampleIndex + 1}/${trajectory.segments[index].length}` : `第 ${index + 1} 点` })));
-          const stride = Math.max(1, Math.ceil(path.length / 48));
+          const path = trajectory.points.flatMap((values, index) => (trajectory.segments?.[index]?.length ? trajectory.segments[index] : [values]).map((sample, sampleIndex) => ({ values: sample, segment: index, label: trajectory.segments?.[index]?.length ? `第 ${index + 1} 点过渡 ${sampleIndex + 1}/${trajectory.segments[index].length}` : `第 ${index + 1} 点` })));
+          const stride = trajectory.linkEvents?.length ? 1 : Math.max(1, Math.ceil(path.length / 48));
           const samples = new Set(Array.from({ length: Math.ceil(path.length / stride) }, (_, index) => index * stride));
           samples.add(path.length - 1);
           const poses = [...samples].sort((first, second) => first - second).map(sampleIndex => path[sampleIndex]);
@@ -1473,7 +1849,17 @@ export function createViewport(container, callbacks) {
             if (homeSamples?.length) homeSamples.forEach((values, index) => poses.push({ values, label: `回 HOME ${index + 1}/${homeSamples.length}` }));
             else for (let step = 1; step <= 8; step++) poses.push({ values: trajectory.points.at(-1).map((value, index) => value + (trajectory.home[index] - value) * step / 8), label: `回 HOME ${step}/8` });
           }
+          const pendingChanges = [...(trajectory.linkEvents || [])];
+          for (const [id, links] of Object.entries(trajectory.initialLinks || {})) toolLinks.set(id, { ...links });
+          this.setPlaybackLinks(toolLinks);
           for (const pose of poses) {
+            await checkpoint();
+            while (pendingChanges.length && pendingChanges[0].index < (pose.segment ?? trajectory.points.length)) {
+              for (const [id, links] of Object.entries(pendingChanges.shift().links)) {
+                toolLinks.set(id, { ...toolLinks.get(id), ...links });
+              }
+              this.setPlaybackLinks(toolLinks);
+            }
             trajectory.axes.forEach((axis, index) => {
               const joint = objects.get(axis.instanceId)?.userData.joints?.get(axis.jointName);
               if (!joint) return;
@@ -1484,10 +1870,12 @@ export function createViewport(container, callbacks) {
             results.checkedSamples++;
             const targetBounds = targets.map(target => ({ ...target, box: bounds(target.mesh).expandByScalar(sceneInflation), oriented: orientedBounds(target.mesh, sceneInflation) }));
             for (const movingMesh of moving) {
+              if (!isVisibleInHierarchy(movingMesh)) continue;
               const movingBox = bounds(movingMesh).expandByScalar(toolInflation);
               const movingOriented = orientedBounds(movingMesh, toolInflation);
               for (const target of targetBounds) {
-                if (target.sameRobot && kinematicJointDistance(movingMesh.userData.meshLink, target.mesh.userData.meshLink, linkParents) <= 1) continue;
+                if (!isVisibleInHierarchy(target.mesh)) continue;
+                if (target.sameRobot && kinematicJointDistance(robotLinkFor(movingMesh, linkNames), robotLinkFor(target.mesh, linkNames), linkParents) <= 1) continue;
                 if (!movingBox.intersectsBox(target.box) || !movingOriented.intersectsOBB(target.oriented)) continue;
                 const label = `${operation.name} ${pose.label} / ${target.name}`;
                 if (!seen.has(label) && results.candidates.length < 20) { seen.add(label); results.candidates.push(label); }
@@ -1495,6 +1883,7 @@ export function createViewport(container, callbacks) {
               for (const zone of interferenceZones) if (movingBox.intersectsBox(zone.box)) occupiedInterferenceZones.add(zone.id);
             }
             for (const [first, second] of selfPairs) {
+              if (!isVisibleInHierarchy(first) || !isVisibleInHierarchy(second)) continue;
               if (!bounds(first).intersectsBox(bounds(second)) || !orientedBounds(first).intersectsOBB(orientedBounds(second)) || !meshesIntersect(first, second)) continue;
               const label = `${operation.name} ${pose.label} / 机械臂本体 ${first.userData.meshLink} ↔ ${second.userData.meshLink}`;
               if (!seen.has(label) && results.candidates.length < 20) { seen.add(label); results.candidates.push(label); }
@@ -1515,7 +1904,7 @@ export function createViewport(container, callbacks) {
     },
     setTransformMode(mode) {
       transformMode = mode;
-      if (!snapEdit) {
+      if (!snapEdit && !processMode) {
         transformControls.setMode(mode);
         transformControls.setSpace(mode === 'rotate' ? 'local' : 'world');
       }
@@ -1542,6 +1931,7 @@ export function createViewport(container, callbacks) {
       renderer.domElement.removeEventListener('pointerdown', onDown);
       renderer.domElement.removeEventListener('pointermove', onMove);
       renderer.domElement.removeEventListener('pointerup', onUp);
+      renderer.domElement.removeEventListener('pointercancel', onUp);
       renderer.domElement.removeEventListener('contextmenu', onContextMenu);
       transformControls.dispose(); controls.dispose(); renderer.dispose(); container.removeChild(renderer.domElement);
       snapOverlay.dispose();

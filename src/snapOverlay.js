@@ -32,6 +32,9 @@ function markerTexture() {
 }
 
 export function createSnapOverlay(scene, camera, container) {
+  const root = new THREE.Group();
+  root.visible = false;
+  scene.add(root);
   const texture = markerTexture();
   const markers = new Map();
   const connection = new THREE.Mesh(
@@ -40,13 +43,14 @@ export function createSnapOverlay(scene, camera, container) {
   );
   connection.renderOrder = 999;
   connection.visible = false;
-  scene.add(connection);
+  root.add(connection);
   const label = document.createElement('div');
   label.className = 'snap-proximity-label';
   label.hidden = true;
   container.appendChild(label);
 
   function update(instances, selectedId, objects) {
+    if (!root.visible) return;
     const points = [];
     const visibleKeys = new Set();
     const pixelSize = distance => distance * 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / Math.max(container.clientHeight, 1);
@@ -65,7 +69,7 @@ export function createSnapOverlay(scene, camera, container) {
         if (!marker) {
           marker = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, transparent: true, depthTest: false, depthWrite: false }));
           marker.renderOrder = 1000;
-          scene.add(marker);
+          root.add(marker);
           markers.set(key, marker);
         }
         marker.position.copy(position);
@@ -110,6 +114,11 @@ export function createSnapOverlay(scene, camera, container) {
     label.textContent = `${Math.round(distance * 1000)} mm · ${distance <= SNAP_DISTANCE ? '可吸附' : '接近中'}`;
   }
 
+  function setVisible(visible) {
+    root.visible = visible;
+    if (!visible) label.hidden = true;
+  }
+
   function dispose() {
     for (const marker of markers.values()) {
       marker.removeFromParent();
@@ -120,8 +129,9 @@ export function createSnapOverlay(scene, camera, container) {
     connection.geometry.dispose();
     connection.material.dispose();
     connection.removeFromParent();
+    root.removeFromParent();
     label.remove();
   }
 
-  return { update, dispose };
+  return { update, setVisible, dispose };
 }

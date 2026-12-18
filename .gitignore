@@ -3,3 +3,17 @@ dist/
 resources/
 __pycache__/
 .venv/
+# Build and release notes
+release/
+packaging/platform-runtime/
+*.blockmap
+*.nsis.7z
+# Local agent state and generated/private validation workspaces
+.codex/
+.workbuddy/
+Beimeiji_Prototype/
+HANDOFF.md
+skills/.workbuddy/
+skills/test1/
+skills/test5/
+skills/test6/

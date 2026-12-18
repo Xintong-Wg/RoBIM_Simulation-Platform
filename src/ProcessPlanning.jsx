@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { GANTRY_ASSET_ID, gantryJoints, gantryParameters } from '../parametricGantry.js';
 import { RAIL_ASSET_ID, railJoints, railParameters } from '../parametricRail.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryJoints } from '../parametricHandlingGantry.js';
 import { planRrtConnect } from './processSimulation.js';
 
 export function ProcessPlanning({ scene, assets, onChange, onNotice, onPreviewJointPath }) {
@@ -15,7 +16,7 @@ export function ProcessPlanning({ scene, assets, onChange, onNotice, onPreviewJo
   while (parent && !visited.has(parent.id)) {
     visited.add(parent.id);
     const parentAsset = assets.find(item => item.id === parent.assetId);
-    const joints = parent.assetId === RAIL_ASSET_ID ? railJoints(railParameters(parent.parameters)) : parent.assetId === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(parent.parameters)) : parentAsset?.joints || [];
+    const joints = parent.assetId === RAIL_ASSET_ID ? railJoints(railParameters(parent.parameters)) : parent.assetId === GANTRY_ASSET_ID ? gantryJoints(gantryParameters(parent.parameters)) : parent.assetId === HANDLING_GANTRY_ASSET_ID ? handlingGantryJoints(parent.parameters) : parentAsset?.joints || [];
     axes.unshift(...joints.map(joint => ({ instance: parent, joint })));
     parent = scene.instances.find(item => item.id === parent.parentId);
   }

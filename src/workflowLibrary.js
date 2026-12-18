@@ -1,4 +1,4 @@
-import { applyWorkflowToProcess } from './workflowMapping.js';
+import { applyWorkflowToProcess, workflowNodeBinding } from './workflowMapping.js';
 import { sceneRobotSystems } from './robotSystems.js';
 import { availableTcpTools } from './processSimulation.js';
 
@@ -57,11 +57,12 @@ export function dispatchWorkflow(scene, assets, workflow, { taskId, workpieceIds
   const robots = sceneRobotSystems(scene.instances, assets);
   for (const node of workflow.nodes) {
     if (node.data.type === 'decision') continue;
-    const robot = robots.find(item => `${item.instanceId}:${item.id}` === node.data.robotKey);
-    if (node.data.robotKey && !robot) throw new Error(`「${node.data.name || node.data.label || node.id}」绑定的机器人不在目标场景中，请另存流程并重新绑定`);
-    if (node.data.tcpToolId) {
+    const data = workflowNodeBinding(scene, workflow, node.data);
+    const robot = robots.find(item => `${item.instanceId}:${item.id}` === data.robotKey);
+    if (data.robotKey && !robot) throw new Error(`「${node.data.name || node.data.label || node.id}」绑定的机器人不在目标场景中，请另存流程并重新绑定`);
+    if (data.tcpToolId) {
       const candidates = robot ? [robot] : robots;
-      if (!candidates.some(item => availableTcpTools(scene.instances, item.instanceId, item).some(tool => tool.id === node.data.tcpToolId))) throw new Error(`「${node.data.name || node.data.label || node.id}」绑定的 TCP 不在目标场景中，请重新绑定`);
+      if (!candidates.some(item => availableTcpTools(scene.instances, item.instanceId, item).some(tool => tool.id === data.tcpToolId))) throw new Error(`「${node.data.name || node.data.label || node.id}」绑定的 TCP 不在目标场景中，请重新绑定`);
     }
   }
   const deployedWorkflow = structuredClone(workflow);

@@ -1,7 +1,9 @@
 .tcp-context-backdrop { position: fixed; inset: 0; z-index: 9; }
-.tcp-context-menu { position: fixed; min-width: 138px; padding: 5px; border: 1px solid #d4d4d8; border-radius: 8px; background: #fff; box-shadow: 0 12px 32px #0f172a30; }
+.tcp-context-menu { position: fixed; min-width: 184px; padding: 6px; border: 1px solid #ffffffbf; border-radius: 12px; background: #ffffffe0; box-shadow: 0 8px 28px #18181b24; backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
 .tcp-context-menu button { width: 100%; padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: #334155; text-align: left; font-size: 12px; cursor: pointer; }
 .tcp-context-menu button:hover { background: #fff7ed; color: #c2410c; }
+.tcp-context-menu button:focus-visible { outline: 2px solid #ff6900; outline-offset: -2px; }
+.tcp-context-menu button:disabled { opacity: .4; cursor: wait; }
 .tcp-dialog { display: flex; flex-direction: column; gap: 14px; width: min(1020px, calc(100vw - 30px)); max-height: min(90vh, 850px); padding: 22px; border: 1px solid #ffffffae; border-radius: 16px; background: #fffffff8; box-shadow: 0 20px 60px #0f172a2e; }
 .tcp-dialog-body { display: grid; grid-template-columns: minmax(320px, 1.5fr) minmax(260px, 1fr); gap: 16px; min-height: 0; overflow: hidden; }
 .tcp-preview { position: relative; min-height: 420px; border: 1px solid #d4d4d8; border-radius: 9px; overflow: hidden; background: #e7edf0; }

@@ -1,0 +1,9 @@
+{
+  "name": "@robim/cutting-library",
+  "version": "1.0.2",
+  "type": "module",
+  "exports": "./src/index.js",
+  "files": ["src", "dist/algorithms.js", "README.md"],
+  "scripts": {"build": "node build.mjs", "prepack": "npm run build"},
+  "peerDependencies": {"three": ">=0.160.0", "dxf-parser": "^1.1.2"}
+}

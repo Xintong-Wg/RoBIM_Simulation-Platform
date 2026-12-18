@@ -4,6 +4,7 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import * as THREE from 'three';
 import { RAIL_ASSET_ID, railUrdf } from '../parametricRail.js';
 import { GANTRY_ASSET_ID, gantryUrdf } from '../parametricGantry.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryUrdf } from '../parametricHandlingGantry.js';
 import { MARKER_ASSET_ID, markerHeight, markerKind, markerSize } from '../markerZone.js';
 
 const parser = new DOMParser({ onError: (level, message) => { if (level !== 'warning') throw new Error(message); } });
@@ -185,6 +186,8 @@ export function exportScene(scene, assets, resourceRoot, exportRoot) {
       ? parser.parseFromString(railUrdf(instance.parameters), 'text/xml')
       : asset.id === GANTRY_ASSET_ID
       ? parser.parseFromString(gantryUrdf(instance.parameters), 'text/xml')
+      : asset.id === HANDLING_GANTRY_ASSET_ID
+      ? parser.parseFromString(handlingGantryUrdf(instance.parameters), 'text/xml')
       : asset.urdf
       ? parseUrdf(fs.readFileSync(path.join(resourceRoot, 'assets', asset.id, asset.urdf), 'utf8'))
       : parser.parseFromString(`<robot name="mesh"><link name="body"><visual><geometry><mesh filename="${asset.files.find(file => /\.stl$/i.test(file))}" scale="${asset.unit === 'mm' ? '0.001 0.001 0.001' : '1 1 1'}"/></geometry></visual></link></robot>`, 'text/xml');

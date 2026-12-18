@@ -54,6 +54,7 @@ export function createViewCube(container, camera, controls) {
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   const raycaster = new THREE.Raycaster();
   let transition = null;
+  let dirty = true;
 
   const goTo = index => {
     const direction = new THREE.Vector3(...views[index].direction);
@@ -80,8 +81,9 @@ export function createViewCube(container, camera, controls) {
   const onCanvasMove = event => {
     const hovered = faceAt(event);
     materials.forEach((material, index) => material.color.set(index === hovered ? '#ffb37d' : '#ffffff'));
+    dirty = true;
   };
-  const onCanvasLeave = () => materials.forEach(material => material.color.set('#ffffff'));
+  const onCanvasLeave = () => { materials.forEach(material => material.color.set('#ffffff')); dirty = true; };
   cubeCanvas.addEventListener('click', onCanvasClick);
   cubeCanvas.addEventListener('mousemove', onCanvasMove);
   cubeCanvas.addEventListener('mouseleave', onCanvasLeave);
@@ -94,10 +96,13 @@ export function createViewCube(container, camera, controls) {
       controls.update();
       if (progress === 1) transition = null;
     }
-    cubeCamera.position.copy(camera.position).sub(controls.target).normalize().multiplyScalar(4);
+    const position = camera.position.clone().sub(controls.target).normalize().multiplyScalar(4);
+    if (!dirty && cubeCamera.position.distanceToSquared(position) < 1e-12 && 1 - Math.abs(cubeCamera.quaternion.dot(camera.quaternion)) < 1e-12) return;
+    cubeCamera.position.copy(position);
     cubeCamera.quaternion.copy(camera.quaternion);
     cubeCamera.updateMatrixWorld();
     renderer.render(cubeScene, cubeCamera);
+    dirty = false;
   };
 
   const dispose = () => {

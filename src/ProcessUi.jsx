@@ -33,3 +33,9 @@ export function ProcessDialog({ title, subtitle, onClose, children, actions, cla
     </div>
   </div>;
 }
+
+export function ProcessSwitch({ label, checked, disabled, onChange }) {
+  return <button type="button" className="process-config-switch" role="switch" aria-label={label} aria-checked={checked} disabled={disabled} onClick={() => onChange(!checked)}>
+    <span aria-hidden="true">{checked ? '启用' : '禁用'}</span>
+  </button>;
+}

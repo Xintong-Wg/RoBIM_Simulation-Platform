@@ -1,0 +1,906 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>坡口切割工艺 · 图纸与特征仿真</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;font-family:"Microsoft YaHei",system-ui,sans-serif;background:#ffffff}
+  #app{position:fixed;inset:0}
+  #panel{position:fixed;top:10px;left:10px;width:350px;max-height:calc(100% - 20px);overflow:auto;
+    background:rgba(255,255,255,.97);border:1px solid #d8dde3;border-radius:10px;color:#1f2933;
+    padding:12px 14px;font-size:12.5px;line-height:1.55;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+  #panel h1{font-size:15px;margin:0 0 6px;color:#111;font-weight:600}
+  #panel h2{font-size:12.5px;margin:10px 0 4px;color:#0b5cab;font-weight:600;border-top:1px solid #eef1f4;padding-top:8px}
+  #panel .cfg{color:#52606d}
+  #selbar{display:flex;gap:6px;align-items:center;margin-bottom:6px;flex-wrap:wrap}
+  select,button,input{font-size:12px;border:1px solid #c5ccd6;border-radius:6px;padding:2px 5px;background:#fff;color:#1f2933}
+  button{cursor:pointer}
+  button.primary{background:#0b5cab;color:#fff;border-color:#0b5cab}
+  table{border-collapse:collapse;width:100%;margin-top:4px}
+  td,th{border:1px solid #e3e7ed;padding:2px 4px;font-size:11px;text-align:left}
+  th{background:#f4f6f9;color:#324054}
+  .warn{color:#c8531c}.err{color:#d6336c}.ok{color:#2f9e44}
+  .tag{display:inline-block;padding:0 5px;border-radius:4px;font-size:11px;margin-right:3px}
+  .tag.split{background:#fff1e0;color:#c8531c}.tag.merge{background:#e6f7ee;color:#2f9e44}
+  .tag.err{background:#ffe6ef;color:#d6336c}
+  #ctrl{position:fixed;left:10px;bottom:10px;background:rgba(255,255,255,.97);border:1px solid #d8dde3;
+    border-radius:10px;padding:8px 12px;color:#1f2933;display:flex;gap:8px;align-items:center;font-size:12px;box-shadow:0 2px 10px rgba(0,0,0,.06);flex-wrap:wrap;max-width:calc(100% - 380px)}
+  #ctrl input[type=range]{width:160px}
+  #status{min-width:120px;color:#0b5cab}
+  #legend{position:fixed;right:10px;top:10px;background:rgba(255,255,255,.97);border:1px solid #d8dde3;border-radius:10px;
+    padding:8px 12px;color:#1f2933;font-size:11.5px;line-height:1.8;box-shadow:0 2px 10px rgba(0,0,0,.06)}
+  #pointdiag{position:fixed;right:12px;bottom:12px;width:min(360px,calc(100% - 24px));max-height:min(46vh,420px);overflow:auto;
+    background:rgba(255,255,255,.72);backdrop-filter:blur(18px) saturate(1.25);-webkit-backdrop-filter:blur(18px) saturate(1.25);
+    border:1px solid rgba(255,255,255,.82);border-radius:14px;color:#1f2933;padding:10px 12px;
+    box-shadow:0 10px 30px rgba(31,41,51,.16);font-size:12px;line-height:1.55;z-index:18}
+  #pointdiag.collapsed{width:auto;max-height:none;padding:0;background:rgba(255,255,255,.66)}
+  #pointdiag.collapsed #pointdiagbody{display:none}
+  #pointdiaghead{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;color:#0b5cab}
+  #pointdiagtoggle{border:0;background:rgba(11,92,171,.1);color:#0b5cab;padding:2px 7px}
+  #pointdiagbody{margin-top:7px}
+  #pointdiag table{margin-top:3px}
+  #pointdiag .muted{color:#52606d}
+  #pointdiag .decision{font-size:14px;font-weight:700;color:#c8531c;margin:4px 0}
+  #pointdiag .rule{padding:5px 7px;border-radius:7px;background:rgba(244,246,249,.82);margin-top:6px}
+  .sw{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:6px;vertical-align:middle}
+  .tcplabel{font-size:11px;color:#52606d}
+  .tcpin{width:52px}
+  #editor input{width:56px}
+  #editor .rowbtn{padding:0 4px;font-size:11px}
+  #app{left:400px}
+  #ctrl{left:400px;max-width:calc(100% - 430px)}
+  #togglepanel{display:none}
+  @media(max-width:999px){
+    #app{left:0}
+    #panel{display:none;top:48px;width:min(350px,calc(100% - 52px));max-height:calc(100% - 110px);z-index:20}
+    body.panel-open #panel{display:block}
+    #togglepanel{display:block;position:fixed;left:10px;top:10px;z-index:21;padding:8px 12px}
+    #ctrl{left:10px;max-width:calc(100% - 46px)}
+    #legend{max-width:180px;font-size:10px;padding:5px 8px}
+  }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<button id="togglepanel">工艺面板</button>
+<div id="panel">
+  <h1>坡口切割工艺 · 特征对照台</h1>
+  <div id="selbar">
+    <select id="case"></select>
+    <button id="prev">◀</button>
+    <button id="next">▶</button>
+  </div>
+  <div class="cfg" id="cfgbox"></div>
+  <h2>全局工艺参数</h2>
+  <div>切割高度 <input id="cutheight" type="number" min="0.1" max="100" step="0.5" value="10" style="width:55px"> mm（TCP 到落点垂直距离）</div>
+  <div>安全高度 <input id="safeheight" type="number" min="20" max="1000" value="50" style="width:55px"> mm　过渡距离 <input id="transitionlength" type="number" min="3" max="200" value="20" style="width:45px"> mm</div>
+  <div>姿态步长 <input id="maxstep" type="number" min="1" max="15" value="5" style="width:45px"> °　角速度 <input id="maxrate" type="number" min="1" max="90" value="20" style="width:45px"> °/s</div>
+  <div>焰直径 <input id="flamediameter" type="number" min="0.1" max="20" step="0.1" value="2" style="width:45px"> mm　焰宽 <input id="kerfwidth" type="number" min="0.1" max="30" step="0.1" value="3" style="width:45px"> mm　收弧延伸 <input id="arcexitextension" type="number" min="0" max="100" step="0.5" value="5" style="width:45px"> mm</div>
+  <button id="applyprocess">应用到全部零件</button>
+  <div id="planningstatus" class="cfg"></div>
+  <details><summary>工艺点定义</summary><div id="pointdefinitions"></div></details>
+  <h2>图纸导入</h2>
+  <input id="drawingfile" type="file" accept=".dxf,.json">
+  <div class="cfg" id="importstatus">已预载附件图纸。DXF 导入需通过“启动工艺可视化.cmd”打开。</div>
+  <div id="annotations"></div>
+  <details open><summary>坡口横截面（材料向右）</summary><select id="sectionedge" style="max-width:100%"></select><div id="sectionview"></div></details>
+  <label><input id="showstock" type="checkbox">显示切除余料</label>
+  <label><input id="showuncut" type="checkbox" checked>高亮未切 / 未贯穿连接面</label>
+  <div id="scrapstatus" class="cfg">余料连通：等待切割</div>
+  <label><input id="showtorch" type="checkbox" checked>显示割炬</label>
+  <label><input id="showpoints" type="checkbox">工艺点</label>
+  <label><input id="showrays" type="checkbox" checked>出焰矢量</label>
+  <h2>割炬（火焰/等离子可切换）</h2>
+  <div class="cfg" id="torchbox"></div>
+  <div class="tcplabel">TCP 校正（改后点“应用”）：</div>
+  <div>
+    TCP X <input class="tcpin" id="tx" type="number" step="0.1" aria-label="TCP X 毫米" value="0"> Y <input class="tcpin" id="ty" type="number" step="0.1" aria-label="TCP Y 毫米" value="0"> Z <input class="tcpin" id="tz" type="number" step="0.1" aria-label="TCP Z 毫米" value="0"> mm<br>
+    Rx <input class="tcpin" id="rx" type="number" step="1" aria-label="原始TCP绕X角度" value="0"> Ry <input class="tcpin" id="ry" type="number" step="1" aria-label="原始TCP绕Y角度" value="0"> Rz <input class="tcpin" id="rz" type="number" step="1" aria-label="原始TCP绕Z角度" value="180"> °
+    <button id="apptcp">应用</button>
+  </div>
+  <div class="cfg">绕原始 TCP 固定轴依次 X → Y → Z 旋转，角度相对原始姿态；绕 TCP 点旋转，零度恢复原始方向。</div>
+  <div id="tcpstatus" class="cfg"></div>
+  <h2>割炬 / 工件 mesh 干涉</h2>
+  <select id="collisionmaterial"><option value="raw">原始轮廓毛坯（保守）</option><option value="finished">成品坡口实体</option></select>
+  <button id="checkcollision">全路径校验</button>
+  <label><input id="collisionstop" type="checkbox">碰撞暂停（关闭可完整仿真异常刀路）</label>
+  <div class="cfg">包含枪体网格、TCP 校正、完整姿态及空程；段内采样最大表面位移 2mm / 转角 1°。</div>
+  <div id="collisionlive" class="cfg">当前姿态：待校验</div>
+  <div id="collisionstatus" class="cfg">全路径：待校验</div>
+  <div id="collisionresults"></div>
+  <h2>角点工艺决策</h2>
+  <div id="corners"></div>
+  <h2>分刀 / R1 射线校验</h2>
+  <div id="cuts"></div>
+  <div id="warnbox"></div>
+  <h2>路径点编辑（改完自动重绘，可增删）</h2>
+  <div id="editor"></div>
+</div>
+<div id="legend">
+  <div><span class="sw" style="background:#9aa0a6"></span>平板工件（灰）</div>
+  <div><span class="sw" style="background:#ff8a00"></span>成品坡口面（按标注角度/高度）</div>
+  <div><span class="sw" style="background:#51a7b5"></span>轮廓内切除余料（可显示）</div>
+  <div><span class="sw" style="background:#111111"></span>轮廓线</div>
+  <div><span class="sw" style="background:#e03131"></span>割缝（焰宽3mm）</div>
+  <div><span class="sw" style="background:#f59f00"></span>引入/起弧</div>
+  <div><span class="sw" style="background:#1c7ed6"></span>空程/收弧</div>
+  <div><span class="sw" style="background:#2f9e44"></span>起弧校验射线（绿通过 / 红失败）</div>
+  <div><span class="sw" style="background:#e67700"></span>有效切割距离（实线）</div>
+  <div><span class="sw" style="background:#7c8795"></span>轴线延长线（虚线）</div>
+  <div><span class="sw" style="background:#dc2626"></span>割炬干涉（红色）</div>
+  <div><span class="sw" style="background:#ff1744"></span>未贯穿位置（红色高亮）</div>
+</div>
+<section id="pointdiag" aria-label="当前工艺点诊断">
+  <div id="pointdiaghead"><span>当前点工艺诊断</span><button id="pointdiagtoggle" aria-expanded="true">收起</button></div>
+  <div id="pointdiagbody"><div class="muted">点击视窗中的工艺点查看附近特征与起弧/收弧判定。</div></div>
+</section>
+<div id="ctrl">
+  <button class="primary" id="play">▶ 播放</button>
+  <input type="range" id="prog" min="0" max="1000" value="0">
+  <select id="speed"><option value="2">2×</option><option value="4">4×</option><option value="8" selected>8×</option><option value="16">16×</option></select>
+  <select id="torchsel"><option value="flame">火焰割炬</option><option value="plasma">等离子割炬</option></select>
+  <button id="resetcam">复位视角</button>
+  <button id="topview">图纸俯视</button>
+  <button id="resetcase">还原本件</button>
+  <button id="export">导出工艺文件</button>
+  <span id="status">就绪</span>
+</div>
+<script type="module">
+import * as THREE from 'https://esm.sh/three@0.160.0';
+import {OrbitControls} from 'https://esm.sh/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+const DATASETS = /*__DATASETS__*/null;
+const TORCH_MODELS = /*__TORCH__*/null;
+const ORIG = JSON.parse(JSON.stringify(DATASETS));   // 还原用
+/*__PATH_PLANNING__*/
+/*__COLLISION_GEOMETRY__*/
+let processSettings={height:10,safeHeight:50,transitionLength:20,maxStep:5,maxRate:20,flameDiameter:2,kerfWidth:3,arcExitExtension:5};
+
+// ---------- 渲染器 / 场景 ----------
+const renderer=new THREE.WebGLRenderer({antialias:true});
+const viewportWidth=()=>Math.max(1,innerWidth-(innerWidth>=1000?400:0));
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(viewportWidth(),innerHeight);
+renderer.shadowMap.enabled=true;
+renderer.toneMapping=THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure=1.05;
+document.getElementById('app').appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0xffffff);
+const camera=new THREE.PerspectiveCamera(42, viewportWidth()/innerHeight, 1, 60000);
+camera.up.set(0,0,1);
+camera.position.set(420,-560,420);
+const controls=new OrbitControls(camera, renderer.domElement);
+controls.target.set(0,0,0);
+scene.add(new THREE.AmbientLight(0xffffff,.7));
+scene.add(new THREE.HemisphereLight(0xffffff,0xdde3ea,.5));
+const dl=new THREE.DirectionalLight(0xffffff,1.15); dl.position.set(800,-600,1400); dl.castShadow=true; scene.add(dl);
+const dl2=new THREE.DirectionalLight(0xcfe0ff,.4); dl2.position.set(-700,500,700); scene.add(dl2);
+const grid=new THREE.GridHelper(4000,40,0xcfd6dd,0xe7ebef);grid.rotation.x=Math.PI/2;grid.position.z=-100;scene.add(grid);
+
+// ---------- 割炬（STL mesh，双模型） ----------
+const torchFrame=new THREE.Group();   // 原点=TCP，局部 +Z=出焰方向
+const torchGroups={};                  // flame/plasma -> {group,mesh}
+let curTorch='flame';
+let tcpVec=new THREE.Vector3(0,0,0);
+let dirVec=new THREE.Vector3(0,0,1);
+let torchCalibrationQuat=new THREE.Quaternion();
+let torchEulerDeg=new THREE.Vector3(0,0,180);
+let tcpManual=false;   // 用户是否手动改过 TCP
+
+function updateTorchCalibration(){
+  const nominalDirection=new THREE.Vector3(...(TORCH_MODELS[curTorch].direction||[0,0,1])).normalize();
+  const original=new THREE.Quaternion().setFromUnitVectors(nominalDirection,new THREE.Vector3(0,0,1));
+  const euler=new THREE.Euler(...torchEulerDeg.toArray().map(THREE.MathUtils.degToRad),'ZYX');
+  torchCalibrationQuat.copy(original).multiply(new THREE.Quaternion().setFromEuler(euler)).normalize();
+  dirVec.set(0,0,1).applyQuaternion(torchCalibrationQuat.clone().invert()).normalize();
+}
+
+function setTorchCalib(key){
+  if(tcpManual) return;   // 手动覆盖后不自动重置
+  const m=TORCH_MODELS[key];
+  tcpVec.set(...(m.tcp||[0,0,0]));
+  torchEulerDeg.set(0,0,180);
+  updateTorchCalibration();
+  document.getElementById('tx').value=tcpVec.x.toFixed(1);
+  document.getElementById('ty').value=tcpVec.y.toFixed(1);
+  document.getElementById('tz').value=tcpVec.z.toFixed(1);
+  document.getElementById('rx').value='0';
+  document.getElementById('ry').value='0';
+  document.getElementById('rz').value='180';
+  document.getElementById('tcpstatus').textContent='';
+}
+
+function buildTorchGroup(key){
+  const m=TORCH_MODELS[key];
+  const g=new THREE.Group();
+  const geo=new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(m.positions,3));
+  geo.computeVertexNormals();
+  const mesh=new THREE.Mesh(geo,new THREE.MeshStandardMaterial({
+    color:key==='flame'?0x4a6a8a:0x7a6a9a,metalness:.35,roughness:.5}));
+  g.add(mesh);
+  g.add(new THREE.AxesHelper(60));
+  const dot=new THREE.Mesh(new THREE.SphereGeometry(3.5,12,12),
+    new THREE.MeshBasicMaterial({color:0xe03131})); g.add(dot);
+  return {group:g, mesh};
+}
+for(const k of ['flame','plasma']) torchGroups[k]=buildTorchGroup(k);
+torchFrame.add(torchGroups.flame.group, torchGroups.plasma.group);
+
+function applyTorchTransform(){
+  const q=torchCalibrationQuat.clone().normalize();
+  for(const k of ['flame','plasma']){
+    const tg=torchGroups[k];
+    tg.group.visible=(k===curTorch);
+    tg.mesh.position.copy(tcpVec).multiplyScalar(-1).applyQuaternion(q);
+    tg.mesh.quaternion.copy(q);
+  }
+}
+
+// ---------- 工件组 ----------
+const wp=new THREE.Group();
+scene.add(wp);
+wp.add(torchFrame);
+
+let curIdx=0, cur=null, frames=[], totalDur=0, center={x:0,y:0}, camFit=null, selectedFrameIndex=null;
+let kerfMesh=null,kerfSteps=[],cutSegments=[],liveTrace=null;
+let finishedVertices=[],rawCollider=null,finishedCollider=null,toolCollider=null;
+let collisionEpoch=0,collisionReport=null,collisionNow={hit:false},lastCollisionProbe=0;
+let rayLine=null,rayExtension=null,pointGroup=null;
+let scrapMesh=null,scrapVisual=null,scrapDisconnected=false,uncutVisual=null,uncutSignature='',uncutInterfaceVertices=[],uncutSimulation=null,uncutError=null,uncutResult=null;
+const escapeHTML=value=>String(value??'').replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));
+
+function fitCamera(bbox){
+  const dx=bbox.max.x-bbox.min.x, dy=bbox.max.y-bbox.min.y, dz=bbox.max.z-bbox.min.z;
+  const r=(Math.max(dx,dy,dz)/2+120)*1.7/Math.min(1,camera.aspect);
+  const cx=(bbox.max.x+bbox.min.x)/2, cy=(bbox.max.y+bbox.min.y)/2, cz=(bbox.max.z+bbox.min.z)/2;
+  controls.target.set(cx,cy,cz);
+  camera.position.set(cx+r*0.8, cy-r*1.1, cz+r*0.7);
+  camera.near=1; camera.far=Math.max(6000,r*6); camera.updateProjectionMatrix();
+}
+
+function makeLabel(lines,color='#111',scale=1){
+  const c=document.createElement('canvas'); const ctx=c.getContext('2d');
+  const fs=40,pad=16,lh=fs*1.3;
+  ctx.font=`bold ${fs}px "Microsoft YaHei",sans-serif`;
+  let w=0; for(const t of lines) w=Math.max(w,ctx.measureText(t).width);
+  c.width=w+pad*2; c.height=lh*lines.length+pad*2;
+  const g=c.getContext('2d');
+  g.fillStyle='rgba(255,255,255,.92)'; g.fillRect(0,0,c.width,c.height);
+  g.strokeStyle='#c5ccd6'; g.strokeRect(1,1,c.width-2,c.height-2);
+  g.font=`bold ${fs}px "Microsoft YaHei",sans-serif`; g.textBaseline='top';
+  lines.forEach((t,i)=>{g.fillStyle=i===0?color:'#324054'; g.fillText(t,pad,pad+i*lh);});
+  const tex=new THREE.CanvasTexture(c); tex.anisotropy=4;
+  const sp=new THREE.Sprite(new THREE.SpriteMaterial({map:tex,depthTest:false,transparent:true}));
+  sp.scale.set(c.width*.5*scale,c.height*.5*scale,1); sp.renderOrder=99;
+  return sp;
+}
+
+function clearGroup(group){
+  for(const child of [...group.children]){
+    group.remove(child);
+    if(child!==torchFrame) child.traverse(item=>item.geometry?.dispose?.());
+  }
+}
+
+const MAT_PLATE=new THREE.MeshStandardMaterial({color:0x9aa0a6,metalness:.25,roughness:.55});
+const MAT_STOCK=new THREE.MeshStandardMaterial({color:0xb9bec5,metalness:.15,roughness:.65,transparent:true,opacity:.55});
+const MAT_BEVEL=new THREE.MeshStandardMaterial({color:0xff8a00,metalness:.2,roughness:.45,
+  emissive:0x331400,emissiveIntensity:.35,side:THREE.DoubleSide});
+const MAT_BEVEL_OPEN=new THREE.MeshStandardMaterial({color:0xff8a00,metalness:.2,roughness:.45,
+  emissive:0x331400,emissiveIntensity:.4,side:THREE.DoubleSide,depthTest:false,transparent:true,opacity:.92});
+const MAT_KERF=new THREE.MeshBasicMaterial({color:0xe03131,side:THREE.DoubleSide,transparent:true,opacity:.95,depthTest:false});
+const MAT_OUTLINE=new THREE.LineBasicMaterial({color:0x111111,depthTest:false});
+
+function distance2(first,second){return Math.hypot(second[0]-first[0],second[1]-first[1]);}
+function tangent2(first,second){const length=distance2(first,second)||1;return [(second[0]-first[0])/length,(second[1]-first[1])/length];}
+/*__SOLID_GEOMETRY__*/
+/*__CUT_SIMULATION__*/
+
+function demoContours(item){
+  const source=(item.finished_contour||item.contour).filter((point,index,points)=>!index||distance2(point,points[index-1])>1e-5).map(point=>point.slice(0,2));
+  if(distance2(source[0],source.at(-1))<1e-5)source.pop();
+  const count=source.length;
+  const edgeCount=item.meta.closed?count:count-1;
+  const points=source.map(point=>point.slice());
+  if(!item.meta.closed){
+    const start=source[0],end=source.at(-1),first=tangent2(source[0],source[1]),last=tangent2(source.at(-2),end);
+    const bounds=[Math.min(...item.stock.map(point=>point[0])),Math.min(...item.stock.map(point=>point[1])),Math.max(...item.stock.map(point=>point[0])),Math.max(...item.stock.map(point=>point[1]))];
+    function boundary(point,direction){
+      const hits=[];
+      for(let axis=0;axis<2;axis++)for(const bound of [bounds[axis],bounds[axis+2]]){
+        if(Math.abs(direction[axis])<1e-10)continue;
+        const distance=(bound-point[axis])/direction[axis];
+        const result=point.map((value,index)=>value+distance*direction[index]);
+        if(distance>0&&result[0]>=bounds[0]-.001&&result[0]<=bounds[2]+.001&&result[1]>=bounds[1]-.001&&result[1]<=bounds[3]+.001)hits.push({distance,point:result});
+      }
+      return hits.sort((one,two)=>one.distance-two.distance)[0]?.point||point;
+    }
+    const before=boundary(start,first.map(value=>-value)),after=boundary(end,last);
+    const rectangle=[[bounds[0],bounds[1]],[bounds[2],bounds[1]],[bounds[2],bounds[3]],[bounds[0],bounds[3]]];
+    const perimeterPoint=point=>Math.abs(point[1]-bounds[1])<.01?point[0]-bounds[0]:Math.abs(point[0]-bounds[2])<.01?bounds[2]-bounds[0]+point[1]-bounds[1]:Math.abs(point[1]-bounds[3])<.01?2*(bounds[2]-bounds[0])+bounds[3]-point[0]:2*(bounds[2]-bounds[0])+bounds[3]-bounds[1]+bounds[3]-point[1];
+    const perimeter=2*(bounds[2]-bounds[0]+bounds[3]-bounds[1]);
+    const afterDistance=perimeterPoint(after),beforeDistance=perimeterPoint(before);
+    const remaining=(beforeDistance-afterDistance+perimeter)%perimeter;
+    const middle=rectangle.map(point=>({point,distance:(perimeterPoint(point)-afterDistance+perimeter)%perimeter})).filter(entry=>entry.distance>1e-4&&entry.distance<remaining-1e-4).sort((one,two)=>one.distance-two.distance).map(entry=>entry.point);
+    const candidate=[...source,after,...middle,before];
+    const inside=(polygon,point)=>{let value=false;for(let index=0,previous=polygon.length-1;index<polygon.length;previous=index++){const first=polygon[index],second=polygon[previous];if((first[1]>point[1])!==(second[1]>point[1])&&point[0]<(second[0]-first[0])*(point[1]-first[1])/(second[1]-first[1])+first[0])value=!value;}return value;};
+    const normal=item.meta.material_side==='left'?[-first[1],first[0]]:[first[1],-first[0]];
+    const test=[(start[0]+source[1][0])/2+normal[0],(start[1]+source[1][1])/2+normal[1]];
+    if(inside(candidate,test))points.push(after,...middle,before);
+    else{
+      const reverseRemaining=perimeter-remaining;
+      const reverse=rectangle.map(point=>({point,distance:(afterDistance-perimeterPoint(point)+perimeter)%perimeter})).filter(entry=>entry.distance>1e-4&&entry.distance<reverseRemaining-1e-4).sort((one,two)=>one.distance-two.distance).map(entry=>entry.point);
+      points.push(after,...reverse,before);
+    }
+  }
+  const clean=points.filter((point,index)=>!index||distance2(point,points[index-1])>1e-5);
+  if(distance2(clean[0],clean.at(-1))<1e-5)clean.pop();
+  return [{points:clean,hole:false,material_side:item.meta.material_side||'left',edges:clean.map((point,index)=>({points:[point,clean[(index+1)%clean.length]],bevels:index<edgeCount?[{angle:(item.meta.slope==='正坡'?1:-1)*item.meta.bevel_angle,height:item.meta.thickness,range:[0,distance2(point,clean[(index+1)%clean.length])]}]:[]}))}];
+}
+
+function renderSolid(contours,thickness,local,stockOptions={}){
+  function mesh(vertices,material){if(!vertices.length)return;const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3));geometry.computeVertexNormals();const result=new THREE.Mesh(geometry,material);result.castShadow=true;result.receiveShadow=true;wp.add(result);}
+  const ordered=[contours.find(contour=>!contour.hole),...contours.filter(contour=>contour.hole)];
+  const triangles=THREE.ShapeUtils.triangulateShape(ordered[0].points.map(point=>new THREE.Vector2(...point)),ordered.slice(1).map(contour=>contour.points.map(point=>new THREE.Vector2(...point))));
+  const solid=buildBevelSolid(ordered,thickness,triangles,{...stockOptions,includeScrap:true});
+  uncutInterfaceVertices=solid.interface||[];
+  for(const kind of ['plate','bevel']){
+    const vertices=solid[kind];
+    for(let index=0;index<vertices.length;index+=3){const point=local(...vertices.slice(index,index+3));vertices[index]=point.x;vertices[index+1]=point.y;vertices[index+2]=point.z;}
+    mesh(vertices,kind==='plate'?new THREE.MeshStandardMaterial({color:0x9aa0a6,metalness:.25,roughness:.55,side:THREE.DoubleSide}):MAT_BEVEL);
+  }
+  finishedVertices=[...solid.plate,...solid.bevel];
+  if(solid.scrap?.length){
+    const vertices=solid.scrap.map((value,index)=>index%3===0?value-center.x:index%3===1?value-center.y:value);
+    const scrapMaterial=new THREE.MeshStandardMaterial({color:0x51a7b5,transparent:true,opacity:.35,depthWrite:false,side:THREE.DoubleSide});
+    const geometry=new THREE.BufferGeometry();geometry.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3));geometry.computeVertexNormals();
+    scrapMesh=new THREE.Mesh(geometry,scrapMaterial);scrapMesh.castShadow=true;scrapMesh.receiveShadow=true;
+    scrapVisual=new THREE.Group();scrapVisual.add(scrapMesh);scrapVisual.visible=document.getElementById('showstock').checked;wp.add(scrapVisual);
+    const edgeGeometry=new THREE.BufferGeometry();edgeGeometry.setAttribute('position',new THREE.Float32BufferAttribute(vertices,3));
+    scrapVisual.add(new THREE.LineSegments(new THREE.EdgesGeometry(edgeGeometry,20),new THREE.LineBasicMaterial({color:0x137d91,transparent:true,opacity:.7})));edgeGeometry.dispose();
+  }
+  const uncutGeometry=new THREE.BufferGeometry();
+  uncutGeometry.setAttribute('position',new THREE.Float32BufferAttribute([],3));
+  uncutVisual=new THREE.Points(uncutGeometry,new THREE.PointsMaterial({color:0xff1744,size:5,sizeAttenuation:false,depthTest:false,transparent:true,opacity:.95}));
+  uncutVisual.renderOrder=25;uncutVisual.visible=false;wp.add(uncutVisual);
+  const outlineGeometry=new THREE.BufferGeometry();
+  outlineGeometry.setAttribute('position',new THREE.Float32BufferAttribute([...solid.plate,...solid.bevel],3));
+  wp.add(new THREE.LineSegments(new THREE.EdgesGeometry(outlineGeometry,20),new THREE.LineBasicMaterial({color:0x303840})));
+  outlineGeometry.dispose();
+}
+/*__COLLISION_RUNTIME__*/
+
+function buildCase(idx){
+  const changedCase=curIdx!==idx||!cur;
+  cur=ProcessPlanning.prepare(DATASETS[idx],processSettings);DATASETS[idx]=cur;curIdx=idx;
+  collisionEpoch++;collisionReport=null;
+  clearGroup(wp); wp.add(torchFrame);
+  kerfMesh=null;kerfSteps=[];cutSegments=[];scrapMesh=null;scrapVisual=null;scrapDisconnected=false;uncutVisual=null;uncutSignature='';uncutInterfaceVertices=[];uncutSimulation=null;uncutError=null;uncutResult=null;
+  const meta=cur.meta; const TH=meta.thickness, BW=meta.bevel_width;
+  const KERF=Number.isFinite(processSettings.kerfWidth)?processSettings.kerfWidth:(meta.kerf||3.0);
+  const FLAME_DIAMETER=Number.isFinite(processSettings.flameDiameter)?processSettings.flameDiameter:(meta.flame_diameter||2.0);
+  const CUT_RADIUS=Math.max(KERF,FLAME_DIAMETER)/2;
+  grid.position.z=-TH-25;
+  wp.rotation.x=THREE.MathUtils.degToRad(meta.workpiece_tilt_deg||0);
+
+  const contour=cur.contour;
+  let minx=1e18,maxx=-1e18,miny=1e18,maxy=-1e18;
+  for(const p of contour){minx=Math.min(minx,p[0]);maxx=Math.max(maxx,p[0]);miny=Math.min(miny,p[1]);maxy=Math.max(maxy,p[1]);}
+  const stock=cur.stock;
+  for(const p of stock){minx=Math.min(minx,p[0]);maxx=Math.max(maxx,p[0]);miny=Math.min(miny,p[1]);maxy=Math.max(maxy,p[1]);}
+  center={x:(minx+maxx)/2, y:(miny+maxy)/2};
+  const L=p=>new THREE.Vector3(p[0]-center.x, p[1]-center.y, (p.length>2?p[2]:0));
+  const L2=(x,y,z=0)=>new THREE.Vector3(x-center.x, y-center.y, z);
+  const closed=meta.closed;
+  const sign = meta.slope==='正坡'?1:-1;
+  const matSide=meta.material_side||'left';
+
+  const visualContours=cur.contours||demoContours(cur);
+  const rawContours=cur.contours||demoContours({...cur,finished_contour:null});
+  const orderedRaw=[rawContours.find(contour=>!contour.hole),...rawContours.filter(contour=>contour.hole)];
+  const rawTriangles=THREE.ShapeUtils.triangulateShape(orderedRaw[0].points.map(point=>new THREE.Vector2(...point)),orderedRaw.slice(1).map(contour=>contour.points.map(point=>new THREE.Vector2(...point))));
+  renderSolid(visualContours,TH,L2,{stockContours:orderedRaw,stockTriangles:rawTriangles});
+  finishedCollider=MeshCollision.make(finishedVertices);
+  const stockContours=orderedRaw.map(contour=>({...contour,edges:contour.edges.map(edge=>({...edge,bevels:[]}))}));
+  const rawSolid=buildBevelSolid(stockContours,TH,rawTriangles);
+  const rawPositions=rawSolid.plate.map((value,index)=>index%3===0?value-center.x:index%3===1?value-center.y:value);
+  rawCollider=MeshCollision.make(rawPositions);
+  for(const cut of cur.cuts)for(const move of cut.moves)if(move.cmd==='PIERCE'){
+    const hits=MeshCollision.ray(rawCollider,L(move.to).toArray(),move.axis,15);
+    const distance=hits[0];
+    const tcpClear=!MeshCollision.inside(rawCollider,L(move.to).toArray());
+    move.ray_check={ok:distance!==undefined&&tcpClear,hit:distance!==undefined,tcp_clear:tcpClear,ray_len:distance===undefined?null:+distance.toFixed(4),impact:distance===undefined?null:move.to.map((value,index)=>value+distance*move.axis[index])};
+  }
+  for(const cut of cur.cuts){
+    const failed=cut.moves.find(move=>move.cmd==='PIERCE'&&!move.ray_check?.ok);
+    cut.blocked_reason=cut.error||cut.planning_error||(failed?failed.ray_check?.tcp_clear===false?'起弧 TCP 接触或进入毛坯':'起弧射线未在 15mm 内命中材料':null);
+    if(!cut.blocked_reason){
+      const entryCollision=cut.moves.find(move=>['DESCEND','PIERCE','LEAD','CUT'].includes(move.cmd)&&MeshCollision.inside(rawCollider,L(move.to).toArray()));
+      if(entryCollision)cut.blocked_reason='下沉/引入 TCP 进入毛坯（'+entryCollision.cmd+'）';
+    }
+  }
+
+  // ---- 割缝（焰宽） ----
+  {
+    const verts=[],idx=[]; let base=0;
+    let motionIndex=0;
+    for(const cut of cur.cuts){
+      let prev=null,prevMove=null;
+      for(const m of cut.moves){
+        const to=L(m.impact||m.to);
+        if(prev&&['PIERCE','LEAD','CUT'].includes(m.cmd)&&prevMove&&(['PIERCE','LEAD','CUT'].includes(prevMove.cmd)||(m.cmd==='PIERCE'&&prevMove.cmd==='DESCEND'))){
+          cutSegments.push({frame:motionIndex,cmd:m.cmd,radius:CUT_RADIUS,unsafe:!!cut.blocked_reason,
+            start:[prev.x+center.x,prev.y+center.y],end:[to.x+center.x,to.y+center.y],
+            startImpact:(prevMove.impact||prevMove.to).slice(),endImpact:(m.impact||m.to).slice(),
+            startAxis:(prevMove.axis||[0,0,-1]).slice(),endAxis:(m.axis||[0,0,-1]).slice(),
+            startTcp:(prevMove.to||prevMove.impact).slice(),endTcp:(m.to||m.impact).slice()});
+          const d=to.clone().sub(prev); d.z=0;
+          if(d.lengthSq()>1e-6){
+            d.normalize();
+            const nx=d.y*KERF/2, ny=-d.x*KERF/2;
+            verts.push(prev.x+nx,prev.y+ny,0.6, prev.x-nx,prev.y-ny,0.6, to.x-nx,to.y-ny,0.6, to.x+nx,to.y+ny,0.6);
+            idx.push(base,base+1,base+2, base,base+2,base+3); base+=4;
+            kerfSteps.push({frame:motionIndex,count:idx.length});
+          }
+        }
+        prev=to;prevMove=m;
+        motionIndex++;
+      }
+    }
+    if(verts.length){
+      const g=new THREE.BufferGeometry();
+      g.setAttribute('position',new THREE.Float32BufferAttribute(verts,3));
+      g.setIndex(idx);
+      const km=new THREE.Mesh(g,MAT_KERF); km.renderOrder=7; wp.add(km);kerfMesh=km;g.setDrawRange(0,0);
+    }
+  }
+
+  // ---- 引入/空程线 ----
+  {
+    const lead=[],rapid=[],unsafe=[];
+    for(const cut of cur.cuts){
+      let prev=null;
+      for(const m of cut.moves){
+        const to=L(m.to);
+        if(prev){
+          if(cut.blocked_reason)unsafe.push(prev.clone(),to.clone());
+          if(m.cmd==='LEAD')lead.push(prev.clone(),to.clone());
+          if(m.cmd==='RAPID'||m.cmd==='RETRACT')rapid.push(prev.clone(),to.clone());
+        }
+        prev=to;
+      }
+    }
+    if(lead.length){const ll=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(lead),
+      new THREE.LineBasicMaterial({color:0xf59f00,depthTest:false})); ll.renderOrder=8; wp.add(ll);}
+    if(rapid.length){const rl=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(rapid),
+      new THREE.LineDashedMaterial({color:0x1c7ed6,dashSize:30,gapSize:20,depthTest:false})); rl.computeLineDistances(); rl.renderOrder=8; wp.add(rl);}
+    if(unsafe.length){const lines=new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(unsafe),new THREE.LineBasicMaterial({color:0xc026d3,depthTest:false}));lines.renderOrder=10;wp.add(lines);}
+  }
+
+  // ---- R1 起弧射线 ----
+  for(const cut of cur.cuts){
+    for(const m of cut.moves){
+      if(m.cmd==='PIERCE'&&m.ray_check){
+        const from=L(m.to);
+        const ok=m.ray_check.ok;
+        const imp=m.ray_check.impact;
+        if(imp){
+          const to=L2(imp[0],imp[1],imp[2]||0);
+          const rl=new THREE.Line(new THREE.BufferGeometry().setFromPoints([from,to]),
+            new THREE.LineBasicMaterial({color:ok?0x2f9e44:0xd6336c,depthTest:false})); rl.renderOrder=9; wp.add(rl);
+        }
+      }
+    }
+  }
+
+  frames=[];
+  let previousPosition=null;
+  for(const cut of cur.cuts){
+    for(const move of cut.moves){
+      const position=L(move.to);
+      const axis=new THREE.Vector3(...(move.axis||[0,0,-1])).normalize();
+      const impact=L(move.impact||move.to);
+      const distance=previousPosition?position.distanceTo(previousPosition):0;
+      const speed=move.cmd==='CUT'?(move.speed||500):(['DESCEND','LEAD'].includes(move.cmd)?600:3000);
+      const duration=move.duration??Math.max(distance/speed*60,move.min_duration||0);
+      frames.push({pos:position,impact,axis,quaternion:new THREE.Quaternion(...move.quaternion),rayLength:move.ray_length||10,pointType:move.point_type,tilt:move.tilt_deg||0,cmd:move.cmd,dur:duration,note:move.note||move.cmd,cutId:cut.id,moveIndex:cut.moves.indexOf(move),featureIndex:cut.segments?.[0]??cut.id,sourceAlpha:cut.start_corner_alpha,sourceStrategy:cut.pierce_strategy,unsafe:!!cut.blocked_reason,unsafeReason:cut.blocked_reason||null});
+      previousPosition=position;
+    }
+  }
+  totalDur=frames.reduce((sum,frame)=>sum+frame.dur,0);
+  liveTrace=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:0xe03131,depthTest:false}));
+  liveTrace.renderOrder=12;wp.add(liveTrace);
+  rayLine=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineBasicMaterial({color:0xe67700,depthTest:false}));rayLine.renderOrder=20;wp.add(rayLine);
+  rayExtension=new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(),new THREE.Vector3()]),new THREE.LineDashedMaterial({color:0x7c8795,dashSize:4,gapSize:3,depthTest:false}));rayExtension.renderOrder=19;wp.add(rayExtension);
+  pointGroup=new THREE.Group();wp.add(pointGroup);
+  const pointPositions=[],pointColors=[];
+  for(const frame of frames){
+    pointPositions.push(...frame.pos.toArray());
+    const color=new THREE.Color(frame.pointType==='process'?0x3b82f6:frame.pointType?.includes('safe')?0x64748b:frame.pointType==='corner'?0x9333ea:0xe67700);
+    pointColors.push(...color.toArray());
+  }
+  const pointsGeometry=new THREE.BufferGeometry();pointsGeometry.setAttribute('position',new THREE.Float32BufferAttribute(pointPositions,3));pointsGeometry.setAttribute('color',new THREE.Float32BufferAttribute(pointColors,3));
+  pointGroup.add(new THREE.Points(pointsGeometry,new THREE.PointsMaterial({size:5,sizeAttenuation:false,vertexColors:true,depthTest:false})));pointGroup.visible=document.getElementById('showpoints').checked;
+  selectedFrameIndex=null;
+
+  const pts3=stock.map(p=>L2(p[0],p[1],0)); pts3.push(L2(stock[0][0],stock[0][1],-TH));
+  fitCamera(new THREE.Box3().setFromPoints(pts3));
+  camFit={target:controls.target.clone(),pos:camera.position.clone()};
+
+  if(changedCase)curTorch = (meta.process==='等离子')?'plasma':'flame';
+  document.getElementById('torchsel').value=curTorch;
+  setTorchCalib(curTorch);
+  applyTorchTransform();
+
+  updatePanel();
+  buildEditor();
+  rebuildCollisionTool();
+  scheduleCollisionCheck();
+}
+
+function updateScrapConnectivity(frameIndex,fraction){
+  const status=document.getElementById('scrapstatus');
+  if(!uncutVisual||!uncutInterfaceVertices.length){
+    if(status)status.textContent='余料连通：没有成品 / 余料连接面';
+    return;
+  }
+  if(!uncutSimulation&&!uncutError){
+    try{
+      const radius=Math.max(processSettings.flameDiameter,processSettings.kerfWidth)/2;
+      uncutSimulation=CutSimulation.compile(uncutInterfaceVertices,cutSegments,{radius,thickness:cur.meta.thickness});
+    }catch(error){uncutError=error.message;}
+  }
+  if(uncutError){
+    scrapDisconnected=false;uncutVisual.visible=false;
+    if(status)status.textContent='余料连通：未完成检测；'+uncutError;
+    return;
+  }
+  const hasCut=cutSegments.some(segment=>segment.frame<frameIndex||(segment.frame===frameIndex&&fraction>0));
+  const result=uncutSimulation.evaluate(frameIndex,fraction);
+  scrapDisconnected=result.disconnected;
+  if(scrapVisual)scrapVisual.visible=document.getElementById('showstock').checked&&!scrapDisconnected;
+  const signature=result.remaining.length+':'+hasCut;
+  if(signature!==uncutSignature){
+    const positions=hasCut?result.remaining.flatMap(sample=>[sample.point[0]-center.x,sample.point[1]-center.y,sample.point[2]]):[];
+    uncutVisual.geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));
+    uncutVisual.geometry.computeBoundingSphere();
+    uncutSignature=signature;
+  }
+  uncutResult=result;
+  uncutVisual.visible=document.getElementById('showuncut').checked&&hasCut&&result.remaining.length>0;
+  if(status){
+    const state=!hasCut?'等待切割':scrapDisconnected?'连接面已切通，余料 mesh 已隐藏':'仍有未切 / 未贯穿连接（红色）';
+    status.textContent='余料连通：'+state+'；残留连接面样本 '+result.remaining.length+'/'+result.total+'；采样间距 ≤ '+result.spacing.toFixed(2)+'mm';
+  }
+}
+
+function classifyFeatureAngle(alpha){
+  if(!Number.isFinite(alpha))return '未提供角度';
+  if(alpha<89)return '锐阳角';
+  if(alpha<=91)return '直阳角';
+  if(alpha<179)return '钝阳角';
+  if(alpha<=181)return '半开放';
+  if(alpha<269)return '钝阴角';
+  if(alpha<=271)return '直阴角';
+  return '锐阴角';
+}
+function nearestFeature(frame){
+  if(!cur?.corners?.length)return null;
+  const point=frame.impact||frame.pos;
+  const px=point.x+center.x,py=point.y+center.y;
+  return cur.corners.map(c=>({corner:c,distance:Math.hypot((c.point?.[0]??0)-px,(c.point?.[1]??0)-py)})).sort((a,b)=>a.distance-b.distance)[0]?.corner||null;
+}
+function pointDecision(frame){
+  const cut=cur?.cuts?.[frame.cutId];
+  const corner=nearestFeature(frame);
+  const alpha=Number.isFinite(frame.sourceAlpha)?frame.sourceAlpha:corner?.alpha;
+  const sub=corner?.sub||classifyFeatureAngle(alpha);
+  let decision='过程切割';
+  if(frame.pointType==='arc_start') decision=cut?.pierce_strategy||'起弧判定未记录';
+  else if(frame.pointType==='arc_end') decision=Math.abs((alpha??NaN)-180)<=1?'半开放收弧':'正常收弧';
+  else if(frame.pointType==='arc_entry_transition') decision='起弧过渡';
+  else if(frame.pointType==='arc_exit_transition') decision='收弧过渡';
+  else if(frame.pointType==='corner_entry_transition') decision='转角前过渡';
+  else if(frame.pointType==='corner') decision='转角点';
+  else if(frame.pointType==='corner_exit_transition') decision='转角后过渡';
+  const slope=cur?.meta?.slope||'—';
+  const process=cur?.meta?.process||'—';
+  const gap=Number.isFinite(alpha)&&Math.abs(Math.tan(alpha*Math.PI/180))>1e-6?Math.abs((cur?.meta?.bevel_width||0)/Math.tan(alpha*Math.PI/180)):0;
+  const rule=alpha===undefined?'当前刀路未提供起点角度':`α=${alpha.toFixed(2)}° → ${sub}；${slope} / ${process}；侧边间距估算 ${gap.toFixed(2)}mm`;
+  return {cut,corner,alpha,sub,decision,slope,process,rule,gap};
+}
+function updatePointDiagnostic(frameIndex=selectedFrameIndex){
+  const body=document.getElementById('pointdiagbody');
+  if(frameIndex===null||!frames[frameIndex]){body.innerHTML='<div class="muted">点击视窗中的工艺点查看附近特征与起弧/收弧判定。</div>';return;}
+  const frame=frames[frameIndex],info=pointDecision(frame),role=ProcessPlanning.roles[frame.pointType]||frame.cmd;
+  const angleText=Number.isFinite(info.alpha)?`${info.alpha.toFixed(2)}°`:'—';
+  body.innerHTML=`<div class="decision">${escapeHTML(info.decision)}</div>`+
+    `<table><tr><th>路径点</th><td>第 ${frameIndex+1} 点｜${escapeHTML(role)}｜刀 ${frame.cutId+1}</td></tr>`+
+    `<tr><th>附近特征</th><td>角点 #${info.corner?.index??'—'}｜坡口边/刀路索引 ${frame.featureIndex??'—'}</td></tr>`+
+    `<tr><th>角度特征</th><td>α = ${angleText}｜${escapeHTML(info.sub)}</td></tr>`+
+    `<tr><th>工艺姿态</th><td>倾角 ${(frame.tilt||0).toFixed(2)}°｜指令 ${escapeHTML(frame.cmd)}</td></tr>`+
+    `<tr><th>起弧策略</th><td>${escapeHTML(info.cut?.pierce_strategy||'—')}</td></tr></table>`+
+    `<div class="rule">${escapeHTML(info.rule)}<br><span class="muted">判定来自当前代码的角度分类、坡口方向和起弧距离规则。</span></div>`+
+    (frame.note?`<div class="muted" style="margin-top:5px">说明：${escapeHTML(frame.note)}</div>`:'');
+}
+function selectNearestPoint(event){
+  if(!frames.length)return;
+  const rect=renderer.domElement.getBoundingClientRect(),mouse=new THREE.Vector2((event.clientX-rect.left)/rect.width*2-1,-((event.clientY-rect.top)/rect.height*2-1));
+  camera.updateMatrixWorld();wp.updateMatrixWorld(true);
+  let best=null,bestDistance=18;
+  frames.forEach((frame,index)=>{const projected=frame.pos.clone().applyMatrix4(wp.matrixWorld).project(camera);const distance=Math.hypot((projected.x-mouse.x)*rect.width/2,(projected.y-mouse.y)*rect.height/2);if(distance<bestDistance){bestDistance=distance;best=index;}});
+  if(best!==null){selectedFrameIndex=best;updatePointDiagnostic(best);}
+}
+renderer.domElement.addEventListener('click',selectNearestPoint);
+document.getElementById('pointdiagtoggle').onclick=()=>{
+  const panel=document.getElementById('pointdiag'),button=document.getElementById('pointdiagtoggle');
+  const collapsed=panel.classList.toggle('collapsed');
+  button.textContent=collapsed?'展开':'收起';
+  button.setAttribute('aria-expanded',String(!collapsed));
+};
+
+function updatePanel(){
+  const meta=cur.meta;
+  document.getElementById('annotations').innerHTML=cur.contours?'<table><tr><th>边</th><th>图纸坡口标注</th></tr>'+cur.contours.flatMap(contour=>contour.edges.flatMap(edge=>(edge.bevels||[]).map(bevel=>`<tr><td>${escapeHTML(edge.handle)}</td><td>${escapeHTML(bevel.text)}</td></tr>`))).join('')+'</table>':'';
+  const sections=(cur.contours||demoContours(cur)).flatMap((contour,contourIndex)=>contour.edges.flatMap((edge,edgeIndex)=>(edge.bevels||[]).map(bevel=>({...bevel,label:`${contour.hole?'内孔':'外轮廓'}${contourIndex+1} · 边 ${edge.handle||edgeIndex+1}`}))));
+  const sectionSelect=document.getElementById('sectionedge'),selected=sectionSelect.value;sectionSelect.replaceChildren();
+  sections.forEach((section,index)=>{const option=document.createElement('option');option.value=index;option.textContent=`${section.label} · ${section.angle}° / ${section.height}mm`;sectionSelect.appendChild(option);});
+  if(selected!==''&&sections[+selected])sectionSelect.value=selected;
+  const drawSection=()=>{
+    const section=sections[+sectionSelect.value],box=document.getElementById('sectionview');
+    if(!section){box.textContent='本件无坡口';return;}
+    const height=section.height,thickness=cur.meta.thickness,land=thickness-height,width=height*Math.tan(Math.abs(section.angle)*Math.PI/180),span=Math.max(width*1.7,thickness*1.8,18),scale=Math.min(260/span,110/thickness);
+    const positive=section.angle>0;
+    const kept=positive?[[width,0],[span,0],[span,thickness],[0,thickness],[0,height]]:[[0,0],[span,0],[span,thickness],[width,thickness],[0,land]];
+    const scrap=positive?[[0,0],[width,0],[0,height]]:[[0,land],[width,thickness],[0,thickness]];
+    const points=polygon=>polygon.map(point=>`${25+point[0]*scale},${18+point[1]*scale}`).join(' ');
+    const face=positive?[[width,0],[0,height]]:[[0,land],[width,thickness]];
+    box.innerHTML=`<svg viewBox="0 0 330 ${Math.max(115,thickness*scale+42)}" style="width:100%;display:block" role="img" aria-label="${positive?'正坡':'反坡'}横截面，钝边${land.toFixed(2)}毫米"><polygon points="${points(scrap)}" fill="#51a7b5" fill-opacity=".3" stroke="#137d91" stroke-dasharray="4 3"/><polygon points="${points(kept)}" fill="#c5cbd1" stroke="#424b55"/><polyline points="${points(face)}" fill="none" stroke="#ff8a00" stroke-width="3"/><text x="${25+span*scale/2}" y="${18+thickness*scale/2}" font-size="12" fill="#324054">保留工件</text></svg><div class="cfg">板厚 ${thickness}mm｜坡口高 ${height}mm｜${positive?'底部':'上部'}钝边 ${land.toFixed(2)}mm｜坡口宽 ${width.toFixed(2)}mm<br>青色为原轮廓内切下的余料，单段直边截面为直角三角形。</div>`;
+  };
+  sectionSelect.onchange=drawSection;drawSection();
+  document.getElementById('cfgbox').innerHTML=
+    `<b>${escapeHTML(cur.name)}</b><br>${escapeHTML(cur.group)}<br>`+
+    `${escapeHTML(meta.slope)} / ${escapeHTML(meta.process)}｜板厚 ${meta.thickness}mm｜坡口角 ${meta.bevel_angle}°（最大坡口宽 ${Number(meta.bevel_width).toFixed(2)}mm）｜焰宽 ${meta.kerf}mm<br>`+
+    `上表面 Z=0，底面 Z=-${meta.thickness}｜主路径割炬距表面 ${(meta.cut_standoff??10*Math.cos(meta.bevel_angle*Math.PI/180)).toFixed(2)}mm｜${meta.closed?'闭合件':'开放试板'}`;
+  document.getElementById('planningstatus').textContent=`全局高度 ${processSettings.height}mm；姿态每步≤${processSettings.maxStep}° / ≤${processSettings.maxRate}°/s；插入 ${cur.planning?.inserted||0} 个姿态过渡点。`;
+  const tm=TORCH_MODELS[curTorch];
+  document.getElementById('torchbox').innerHTML=
+    `<b>${tm.name}</b>（${tm.tris} 面）<br>`+
+    `TCP = [${tcpVec.toArray().map(v=>v.toFixed(1)).join(', ')}] mm<br>`+
+    `原始 TCP 欧拉角 [Rx, Ry, Rz] = [${torchEulerDeg.toArray().map(value=>value.toFixed(1)).join(', ')}]°${tcpManual?'<span class="warn">［手动覆盖］</span>':''}`;
+  let ch='<table><tr><th>#</th><th>α</th><th>类型</th><th>图元</th><th>起弧</th><th>转角</th></tr>';
+  for(const c of cur.corners){
+    const split=c.transition.action==='分刀';
+    const err=c.pierce.strategy==='无法起弧';
+    ch+=`<tr><td>${c.index}</td><td>${c.alpha}°</td><td>${c.sub}</td><td>${c.geometry||'-'}</td>
+         <td${err?' class="err"':''}>${c.pierce.strategy}</td>
+         <td><span class="tag ${err?'err':split?'split':'merge'}">${c.transition.action}</span>${split?'':c.transition.mode||''}</td></tr>`;
+  }
+  ch+='</table>';
+  document.getElementById('corners').innerHTML=ch;
+  document.getElementById('cuts').innerHTML=cur.cuts.map(c=>{
+    const pm=c.moves.find(m=>m.cmd==='PIERCE');
+    const ray=pm&&pm.ray_check?pm.ray_check:null;
+    return `<div>刀${c.id+1}：${c.moves.length} 运动，起弧 <b>${c.pierce_strategy}</b>`+
+      (c.blocked_reason?` <span class="err">[异常仍可播放] ${escapeHTML(c.blocked_reason)}</span>`:'')+
+      (ray?`<br>R1：射线 ${ray.ray_len??'—'}mm，${ray.ok?'<span class="ok">校验通过 ✓</span>':'<span class="err">校验失败 ✗</span>'}`:'')+`</div>`;
+  }).join('');
+  const exp=cur.expected?`<div class="cfg">预期：${escapeHTML(cur.expected)}</div>`:'';
+  document.getElementById('warnbox').innerHTML=exp+(cur.warnings.length?
+    '<h2 class="warn">⚠ 警告</h2>'+cur.warnings.map(w=>`<div class="warn">· ${escapeHTML(w)}</div>`).join(''):'');
+}
+
+// ---------- 路径点编辑 ----------
+function buildEditor(){
+  const box=document.getElementById('editor');
+  let h='<table><tr><th>刀</th><th>#</th><th>工艺点 / 指令</th><th>x</th><th>y</th><th>z</th><th>倾角</th><th>速度</th><th></th></tr>';
+  cur.cuts.forEach((cut,ci)=>{
+    cut.moves.forEach((m,mi)=>{
+      h+=`<tr><td>${ci+1}</td><td>${mi}</td><td>${ProcessPlanning.roles[m.point_type]||''}<br>${m.cmd}</td>`+
+        `<td><input data-ci="${ci}" data-mi="${mi}" data-f="0" value="${m.to[0]}"></td>`+
+        `<td><input data-ci="${ci}" data-mi="${mi}" data-f="1" value="${m.to[1]}"></td>`+
+        `<td><input data-ci="${ci}" data-mi="${mi}" data-f="2" value="${m.to[2]}"></td>`+
+        `<td><input data-ci="${ci}" data-mi="${mi}" data-f="tilt" value="${m.tilt_deg||0}"></td>`+
+        `<td><input data-ci="${ci}" data-mi="${mi}" data-f="speed" value="${m.speed||''}"></td>`+
+        `<td><button class="rowbtn" data-act="add" data-ci="${ci}" data-mi="${mi}">＋</button>`+
+        `<button class="rowbtn" data-act="del" data-ci="${ci}" data-mi="${mi}">－</button></td></tr>`;
+    });
+  });
+  h+='</table>';
+  box.innerHTML=h;
+  box.querySelectorAll('input').forEach(inp=>{
+    inp.onchange=()=>{
+      const ci=+inp.dataset.ci, mi=+inp.dataset.mi, f=inp.dataset.f;
+      const m=DATASETS[curIdx].cuts[ci].moves[mi];
+      delete m.generated_transition;
+      const v=parseFloat(inp.value);
+      if(isNaN(v)) return;
+      if(f==='tilt'){
+        m.tilt_deg=v;
+        const axis=new THREE.Vector3(...(m.axis||[1,0,-1]));axis.z=0;
+        if(axis.lengthSq()<1e-8)axis.set(1,0,0);
+        axis.normalize().multiplyScalar(Math.sin(Math.abs(v)*Math.PI/180));axis.z=-Math.cos(Math.abs(v)*Math.PI/180);m.axis=axis.toArray();
+      }
+      else if(f==='speed') m.speed=v;
+      else m.to[+f]=v;
+      if(f!=='speed'){
+        m.impact=m.to.map((value,index)=>value+(m.axis?.[index]||0)*(m.ray_length||10));
+        delete m.ray_check;
+        const warning='路径点已手动修改；已重新计算射线命中与 mesh 干涉。';
+        if(!cur.warnings.includes(warning))cur.warnings.push(warning);
+      }
+      buildCase(curIdx);
+    };
+  });
+  box.querySelectorAll('button.rowbtn').forEach(btn=>{
+    btn.onclick=()=>{
+      const ci=+btn.dataset.ci, mi=+btn.dataset.mi;
+      const moves=DATASETS[curIdx].cuts[ci].moves;
+      if(btn.dataset.act==='add'){
+        const copy=structuredClone(moves[mi]);delete copy.generated_transition;moves.splice(mi+1,0,copy);
+      }else{
+        if(moves.length>2) moves.splice(mi,1);
+      }
+      buildCase(curIdx);
+    };
+  });
+}
+
+// ---------- 下拉 ----------
+const sel=document.getElementById('case');
+document.getElementById('togglepanel').onclick=()=>document.body.classList.toggle('panel-open');
+function refreshCases(){
+  sel.replaceChildren();
+  const grouped={};
+  DATASETS.forEach((item,index)=>{(grouped[item.group]??=[]).push(index);});
+  for(const [name,indices] of Object.entries(grouped)){
+    const group=document.createElement('optgroup');group.label=name;
+    for(const index of indices){const option=document.createElement('option');option.value=index;option.textContent=DATASETS[index].name;group.appendChild(option);}
+    sel.appendChild(group);
+  }
+}
+document.getElementById('drawingfile').onchange=async event=>{
+  const file=event.target.files[0];if(!file)return;
+  const message=document.getElementById('importstatus');message.textContent='正在解析 '+file.name+'…';
+  try{
+    let result;
+    if(file.name.toLowerCase().endsWith('.json'))result=JSON.parse(await file.text());
+    else{
+      if(!['http:','https:'].includes(location.protocol))throw new Error('请双击“启动工艺可视化.cmd”打开页面后导入 DXF；也可用命令行解析后导入 JSON。');
+      const response=await fetch('/api/import-dxf',{method:'POST',headers:{'Content-Type':'application/dxf','X-Filename':encodeURIComponent(file.name)},body:await file.arrayBuffer()});
+      result=await response.json();if(!response.ok)throw new Error(result.error||'导入失败');
+    }
+    const imported=result.cases||(result.case?[result.case]:Array.isArray(result)?result:[]);
+    if(!imported.length||imported.some(item=>!item.meta||!item.contour?.length||!item.stock?.length||!Array.isArray(item.cuts)))throw new Error('JSON 中缺少有效零件/轮廓/刀路');
+    const first=DATASETS.length;
+    for(const item of imported){DATASETS.push(item);ORIG.push(structuredClone(item));}
+    refreshCases();sel.value=first;buildCase(first);resetPlay();
+    message.textContent=`导入 ${imported.length} 件，${result.report?.annotations??imported.reduce((sum,item)=>sum+(item.meta.annotation_count||0),0)} 条坡口。${(result.report?.warnings||[]).join('；')}`;
+  }catch(error){message.textContent='导入失败：'+error.message;}
+  finally{event.target.value='';}
+};
+document.getElementById('showstock').onchange=()=>{const currentTime=t;buildCase(curIdx);t=currentTime;};
+document.getElementById('showuncut').onchange=()=>{if(uncutVisual)uncutVisual.visible=document.getElementById('showuncut').checked&&!!uncutResult;};
+document.getElementById('showtorch').onchange=event=>torchFrame.visible=event.target.checked;
+document.getElementById('showpoints').onchange=event=>{if(pointGroup)pointGroup.visible=event.target.checked;};
+document.getElementById('checkcollision').onclick=()=>runCollisionCheck();
+document.getElementById('collisionmaterial').onchange=()=>{lastCollisionProbe=0;scheduleCollisionCheck();};
+document.getElementById('applyprocess').onclick=()=>{
+  const proposed={height:+document.getElementById('cutheight').value,safeHeight:+document.getElementById('safeheight').value,transitionLength:+document.getElementById('transitionlength').value,maxStep:+document.getElementById('maxstep').value,maxRate:+document.getElementById('maxrate').value,flameDiameter:+document.getElementById('flamediameter').value,kerfWidth:+document.getElementById('kerfwidth').value,arcExitExtension:+document.getElementById('arcexitextension').value};
+  if(!Object.values(proposed).every(Number.isFinite)||proposed.height<=0||proposed.height>100||proposed.safeHeight<20||proposed.safeHeight>1000||proposed.transitionLength<3||proposed.transitionLength>200||proposed.maxStep<1||proposed.maxStep>15||proposed.maxRate<1||proposed.maxRate>90||proposed.flameDiameter<=0||proposed.flameDiameter>20||proposed.kerfWidth<=0||proposed.kerfWidth>30||proposed.arcExitExtension<0||proposed.arcExitExtension>100){document.getElementById('planningstatus').textContent='参数超出范围，请检查输入。';return;}
+  processSettings=proposed;buildCase(curIdx);resetPlay();
+};
+document.getElementById('pointdefinitions').innerHTML=Object.entries(ProcessPlanning.roles).map(([key,label])=>`<div><b>${label}</b>：${({safe_entry:'熄焰进入目标位置，完成姿态后下降',arc_start:'首次点火位置，射线命中距离不超过15mm',arc_entry_transition:'沿侧边引入或随位移变姿态，满足步长与角速度',process:'维持坡口角度，工具X轴沿轮廓切线',arc_exit_transition:'收弧前有姿态变化时插入，保持移动',arc_end:'切割终点关闭切割弧',safe_exit:'熄焰、保持末姿态抬至安全高度',corner_entry_transition:'进入连续圆弧或转角前的过程过渡',corner:'圆弧中部或连续拐角中心位置',corner_exit_transition:'离开转角，回到过程姿态',safe_transfer:'熄焰后在安全高度位移并调姿'})[key]}</div>`).join('');
+document.getElementById('topview').onclick=()=>{wp.rotation.x=0;const distance=camFit.pos.distanceTo(camFit.target);controls.target.copy(camFit.target);camera.position.copy(camFit.target).add(new THREE.Vector3(0,-.001,distance));};
+let groups={};
+DATASETS.forEach((c,i)=>{(groups[c.group]=groups[c.group]||[]).push(i);});
+for(const g in groups){
+  const og=document.createElement('optgroup'); og.label=g;
+  for(const i of groups[g]){const o=document.createElement('option'); o.value=i; o.textContent=DATASETS[i].name; og.appendChild(o);}
+  sel.appendChild(og);
+}
+sel.onchange=()=>{buildCase(+sel.value); resetPlay();};
+document.getElementById('prev').onclick=()=>{curIdx=(curIdx-1+DATASETS.length)%DATASETS.length; sel.value=curIdx; buildCase(curIdx); resetPlay();};
+document.getElementById('next').onclick=()=>{curIdx=(curIdx+1)%DATASETS.length; sel.value=curIdx; buildCase(curIdx); resetPlay();};
+document.getElementById('resetcam').onclick=()=>{if(camFit){controls.target.copy(camFit.target); camera.position.copy(camFit.pos);}};
+document.getElementById('resetcase').onclick=()=>{DATASETS[curIdx]=JSON.parse(JSON.stringify(ORIG[curIdx])); buildCase(curIdx); resetPlay();};
+document.getElementById('torchsel').onchange=e=>{curTorch=e.target.value; tcpManual=false; setTorchCalib(curTorch); applyTorchTransform(); updatePanel();rebuildCollisionTool();scheduleCollisionCheck();};
+document.getElementById('apptcp').onclick=()=>{
+  const inputs=['tx','ty','tz','rx','ry','rz'].map(id=>document.getElementById(id));
+  const values=inputs.map(input=>input.value.trim()===''?NaN:Number(input.value));
+  if(!values.every(Number.isFinite)){document.getElementById('tcpstatus').textContent='请输入有效的 TCP 坐标及欧拉角。';return;}
+  tcpVec.set(...values.slice(0,3));
+  torchEulerDeg.set(...values.slice(3));
+  updateTorchCalibration();
+  tcpManual=true;
+  applyTorchTransform(); updatePanel();rebuildCollisionTool();scheduleCollisionCheck();
+  document.getElementById('tcpstatus').textContent='已应用 TCP / 欧拉角，正在重新校验干涉。';
+};
+document.getElementById('export').onclick=()=>{
+  const out={
+    exported_at:new Date().toISOString(),
+    note:'坡口切割工艺文件：分类清单(corners)+点切割路径(cuts.moves)，用户手动调整版本',
+    case:{id:cur.id,name:cur.name,group:cur.group,geometry:cur.geometry,
+          slope:cur.slope,process:cur.process,expected:cur.expected,notes:cur.notes,
+          meta:cur.meta,contour:cur.contour,finished_contour:cur.finished_contour,contours:cur.contours,stock:cur.stock,planning:cur.planning,
+          corners:cur.corners,cuts:cur.cuts,warnings:cur.warnings},
+    torch:{model:curTorch,tcp:tcpVec.toArray(),euler_xyz_deg:torchEulerDeg.toArray(),euler_convention:'extrinsic XYZ; Rz * Ry * Rx; degrees; original TCP axes; mesh rotates around TCP',mesh_quaternion_xyzw:torchCalibrationQuat.toArray(),direction:dirVec.toArray()},process_settings:processSettings,point_definitions:ProcessPlanning.roles,collision:collisionReport
+  };
+  const blob=new Blob([JSON.stringify(out,null,1)],{type:'application/json'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+  a.download=(cur.id||'case').replace(/[\\/:*?"<>|]/g,'_')+'_工艺.json';
+  a.click(); URL.revokeObjectURL(a.href);
+};
+
+// ---------- 播放 ----------
+let t=0, playing=false, speedMul=8;
+const btn=document.getElementById('play'), prog=document.getElementById('prog'),
+      status=document.getElementById('status'), speedSel=document.getElementById('speed');
+btn.onclick=()=>{if(!playing&&document.getElementById('collisionstop').checked&&(!collisionReport?.complete||collisionReport?.reason)){status.textContent='请等待全路径干涉校验完成';return;}playing=!playing; btn.textContent=playing?'⏸ 暂停':'▶ 播放';};
+speedSel.onchange=()=>speedMul=+speedSel.value;
+prog.oninput=()=>{t=+prog.value/1000*totalDur; playing=false; btn.textContent='▶ 播放';};
+function resetPlay(){t=0; playing=false; btn.textContent='▶ 播放'; prog.value=0;}
+
+const clock=new THREE.Clock();
+globalThis.bevelDebug={get current(){return cur;},get frames(){return frames;},get duration(){return totalDur;},get datasets(){return DATASETS;},get torch(){return torchFrame;},get scene(){return scene;},get wp(){return wp;},select(index){sel.value=index;buildCase(index);resetPlay();},seek(fraction){t=fraction*totalDur;playing=false;},poseAt:time=>poseAt(time)};
+const PLUS_Z=new THREE.Vector3(0,0,1);
+function poseAt(time){
+  if(!frames.length)return null;
+  let elapsed=0;
+  for(let index=0;index<frames.length;index++){
+    const frame=frames[index];
+    if(time<=elapsed+frame.dur||index===frames.length-1){
+      const fraction=THREE.MathUtils.clamp((time-elapsed)/Math.max(frame.dur,1e-9),0,1);
+      const previous=frames[Math.max(0,index-1)];
+      return {...interpolateFrame(previous,frame,fraction),tilt:previous.tilt+(frame.tilt-previous.tilt)*fraction,
+              cmd:frame.cmd,note:frame.note,pointType:frame.pointType,idx:index,fraction,cutId:frame.cutId,unsafe:frame.unsafe,unsafeReason:frame.unsafeReason};
+    }
+    elapsed+=frame.dur;
+  }
+}
+function animate(){
+  requestAnimationFrame(animate);
+  const dt=clock.getDelta();
+  if(playing&&totalDur>0){
+    const next=Math.min(totalDur,t+dt*speedMul);
+    const contact=document.getElementById('collisionstop').checked?collisionReport?.contacts.find(item=>item.time>=t-1e-8&&item.time<=next):null;
+    t=contact?contact.time:next;
+    if(contact||t>=totalDur){playing=false;btn.textContent='▶ 播放';lastCollisionProbe=0;}
+  }
+  if(totalDur>0) prog.value=Math.round(t/totalDur*1000);
+  if(frames.length){
+    const pose=poseAt(t);
+    torchFrame.quaternion.copy(pose.quaternion);
+    torchFrame.position.copy(pose.pos);
+    const flameOn=['CUT','PIERCE','LEAD'].includes(pose.cmd);
+    torchFrame.visible=document.getElementById('showtorch').checked;
+    if(kerfMesh){const completed=kerfSteps.filter(step=>step.frame<pose.idx||(step.frame===pose.idx&&pose.fraction>=1));kerfMesh.geometry.setDrawRange(0,completed.at(-1)?.count||0);}
+    liveTrace.visible=pose.cmd==='CUT';
+    if(liveTrace.visible){
+      const previous=frames[Math.max(0,pose.idx-1)].impact;
+      liveTrace.geometry.setFromPoints([new THREE.Vector3(previous.x,previous.y,.8),new THREE.Vector3(pose.impact.x,pose.impact.y,.8)]);
+    }
+    const showRays=document.getElementById('showrays').checked;
+    rayLine.visible=showRays;rayExtension.visible=showRays;
+    const direction=new THREE.Vector3(0,0,1).applyQuaternion(pose.quaternion);
+    const effective=flameOn?pose.pos.distanceTo(pose.impact):processSettings.height/Math.max(.05,-direction.z);
+    const end=pose.pos.clone().addScaledVector(direction,effective);
+    rayLine.geometry.setFromPoints([pose.pos,end]);rayLine.material.color.set(flameOn?0xe67700:0x9aa5b1);
+    rayExtension.geometry.setFromPoints([end,end.clone().addScaledVector(direction,Math.max(40,cur.meta.thickness/Math.max(.1,-direction.z)+15))]);rayExtension.computeLineDistances();
+    updateLiveCollision(pose);
+    updateScrapConnectivity(pose.idx,pose.fraction);
+    status.textContent=`刀${pose.cutId+1} ${ProcessPlanning.roles[pose.pointType]||pose.cmd}${pose.unsafe?'｜异常路径':''}｜距离 ${effective.toFixed(1)}mm`;
+  }
+  controls.update();
+  renderer.render(scene,camera);
+}
+addEventListener('resize',()=>{const width=viewportWidth();camera.aspect=width/innerHeight;camera.updateProjectionMatrix();renderer.setSize(width,innerHeight);});
+
+applyTorchTransform();
+buildCase(0);
+animate();
+</script>
+</body>
+</html>

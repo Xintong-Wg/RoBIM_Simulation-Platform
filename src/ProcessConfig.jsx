@@ -3,13 +3,15 @@ import { ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, Handle, Po
 import '@xyflow/react/dist/style.css';
 import { ChevronDown, GitBranch, House, Magnet, ScanLine, Settings2, Upload } from 'lucide-react';
 import { externalAxesForRobot, sceneRobotSystems } from './robotSystems.js';
-import { availableTcpTools } from './processSimulation.js';
+import { availableTcpTools, processTasks, resetStation, setTaskPlanningOption } from './processSimulation.js';
 import { workflowFromProcess } from './workflowMapping.js';
 import { markerZones } from '../markerZone.js';
 import { WorkflowLibraryPanel } from './WorkflowLibraryPanel.jsx';
 import { WorkflowTargetDialog } from './WorkflowTargetDialog.jsx';
-import { ProcessButton, ProcessDialog } from './ProcessUi.jsx';
+import { ProcessButton, ProcessDialog, ProcessSwitch } from './ProcessUi.jsx';
 import { workflowApi, workflowDocument, workflowFolderPath, workflowJson } from './workflowLibrary.js';
+
+import { withProcessThresholdFields } from './processThresholds.js';
 
 const orientationFields = (flangeLimit, tcpLimit) => [
   { key: 'flangeReferenceAngleDeg', label: '法兰 +Z 与世界 −Z 的目标夹角', unit: '°', default: 0, min: 0, max: 180 },
@@ -29,15 +31,15 @@ const fieldsForSkill = skill => {
     { key: 'tcpToleranceDeg', label: '成像方向允许误差', unit: '°', default: 45, min: 0, max: 180 },
   ]) if (!fields.some(item => item.key === field.key)) fields.push(field);
   const defaults = orientationDefaults[skill.type];
-  if (!defaults) return fields;
-  return [...fields.filter(field => !orientationKeys.has(field.key) && field.key !== 'bevelAngleDeg' && !(skill.type === 'handling' && field.key === 'tcpToleranceDeg')), ...orientationFields(...defaults).filter(field => skill.type !== 'cutting' || !field.key.startsWith('tcp'))];
+  if (!defaults) return withProcessThresholdFields(skill, fields);
+  return withProcessThresholdFields(skill, [...fields.filter(field => !orientationKeys.has(field.key) && field.key !== 'bevelAngleDeg' && !(skill.type === 'handling' && field.key === 'tcpToleranceDeg')), ...orientationFields(...defaults).filter(field => skill.type !== 'cutting' || !field.key.startsWith('tcp'))]);
 };
 
 const fallbackSkills = [
-  { type: 'handling', label: '搬运', description: '上料、转运与下料', icon: Magnet, parameters: [{ key: 'handlingType', label: '搬运类型', type: 'select', options: [{ value: 'loading', label: '上料' }, { value: 'unloading', label: '下料' }], default: 'loading' }, { key: 'destinationMode', label: '搬运终点', type: 'select', options: [{ value: 'auto', label: '自动轮询标记点' }, { value: 'specified', label: '指定标记点' }], default: 'auto' }, { key: 'safeHeightMm', label: '安全高度', unit: 'mm', default: 100 }, { key: 'pointSpeedMmS', label: '工艺速度', unit: 'mm/s', default: 200 }, { key: 'tcpToleranceDeg', label: 'TCP 与法兰夹角上限', unit: '°', default: 10, min: 0, max: 180 }, { key: 'flangeTiltLimitDeg', label: '法兰目标方向最大偏角', unit: '°', default: 20, min: 0, max: 180 }, { key: 'useExternalAxes', label: '启用外部轴', unit: '', default: false }] },
-  { type: 'cutting', label: '切割', description: '沿轮廓切割', icon: ScanLine, parameters: [{ key: 'safeHeightMm', label: '安全高度', unit: 'mm', default: 100 }, { key: 'pointSpeedMmS', label: '切割速度', unit: 'mm/s', default: 30 }, { key: 'tcpToleranceDeg', label: 'TCP 目标姿态允许误差', unit: '°', default: 20, min: 1, max: 90 }, { key: 'flangeTiltLimitDeg', label: '法兰目标方向最大偏角', unit: '°', default: 70, min: 0, max: 180 }, { key: 'useExternalAxes', label: '启用外部轴', unit: '', default: false }] },
+  { type: 'handling', label: '搬运', description: '上料、转运与放置', icon: Magnet, parameters: [{ key: 'handlingType', label: '搬运类型', type: 'select', options: [{ value: 'loading', label: '上料' }, { value: 'unloading', label: '下料' }], default: 'loading' }, { key: 'destinationMode', label: '搬运终点', type: 'select', options: [{ value: 'auto', label: '自动轮询标记点' }, { value: 'specified', label: '指定标记点' }], default: 'auto' }, { key: 'safeHeightMm', label: '安全高度', unit: 'mm', default: 100 }, { key: 'pointSpeedMmS', label: '工艺速度', unit: 'mm/s', default: 200 }, ...orientationFields(20, 10), { key: 'useExternalAxes', label: '启用外部轴', unit: '', default: false }] },
+  { type: 'cutting', label: '切割', description: '按图纸坡口工艺刀路切割', icon: ScanLine, parameters: [{ key: 'safeHeightMm', label: '安全高度', unit: 'mm', default: 100 }, { key: 'cutHeightMm', label: '切割高度', unit: 'mm', default: 10, min: .1, max: 100 }, { key: 'transitionLengthMm', label: '转角过渡距离', unit: 'mm', default: 20, min: .1 }, { key: 'pointSpeedMmS', label: '切割速度', unit: 'mm/s', default: 30 }, { key: 'tcpToleranceDeg', label: 'TCP 工艺目标姿态允许误差', unit: '°', default: 20, min: 1, max: 90 }, ...orientationFields(70, 20).filter(field => !field.key.startsWith('tcp')), { key: 'useExternalAxes', label: '启用外部轴', unit: '', default: false }] },
   { type: 'waiting', label: '等待点', description: '从前置工序 retract 点抬升等待', icon: Settings2, parameters: [{ key: 'useExternalAxes', label: '启用外部轴', unit: '', default: true }, { key: 'tcpOffsetMm', label: 'TCP 偏移 XYZ', unit: 'mm', default: [0, 0, 800] }, { key: 'externalAxisOffsets', label: '外部轴偏移 JSON', unit: '', default: {} }] },
-  { type: 'home', label: '回 HOME', description: '沿避障轨迹返回场景 HOME 轴值', icon: House, parameters: [{ key: 'useExternalAxes', label: '外部轴一起回 HOME', unit: '', default: false }, { key: 'travelSpeedMmS', label: '回位速度', unit: 'mm/s', default: 400 }] },
+  { type: 'home', label: '回 HOME', description: '沿避障轨迹返回场景 HOME 轴值', icon: House, parameters: [{ key: 'useExternalAxes', label: '外部轴一起回 HOME', unit: '', default: false }, { key: 'travelSpeedMmS', label: '回位速度', unit: 'mm/s', default: 400 }, ...orientationFields(20, 10)] },
   { type: 'camera', label: '虚拟相机', description: '拍照与点云采集', icon: Settings2, parameters: [{ key: 'pointSpeedMmS', label: '移动速度', unit: 'mm/s', default: 200 }] },
   { type: 'decision', label: '条件判断', description: '根据前一步结果分支', icon: GitBranch, parameters: [{ key: 'field', label: '判断字段', unit: '', default: 'pointCount' }, { key: 'operator', label: '运算符', unit: '', default: '>' }, { key: 'value', label: '目标值', unit: '', default: 0 }] },
 ];
@@ -67,10 +69,41 @@ function SkillField({ field, value, onChange }) {
   if (field.type === 'select') return <label>{field.label}<small>{field.unit}</small><select value={value ?? field.default ?? ''} onChange={event => onChange(event.target.value)}>{(field.options || []).map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label>;
   if (Array.isArray(field.default)) return <div className="workflow-vector-field"><span>{field.label}<small>{field.unit}</small></span><div>{['X', 'Y', 'Z'].map((axis, index) => <label key={axis}>{axis}<input type="number" step="1" value={Number(Array.isArray(value) ? value[index] ?? 0 : field.default[index] ?? 0)} onChange={event => onChange((Array.isArray(value) ? value : field.default).map((entry, at) => at === index ? Number(event.target.value) || 0 : Number(entry) || 0))} /></label>)}</div></div>;
   if (field.default && typeof field.default === 'object') return <label>{field.label}<small>{field.unit}</small><input type="text" value={typeof value === 'string' ? value : JSON.stringify(value || {})} onChange={event => { try { onChange(JSON.parse(event.target.value || '{}')); } catch { /* keep editing invalid JSON */ } }} /></label>;
-  return <label>{field.label}<small>{field.unit}</small><input type={typeof field.default === 'number' ? 'number' : 'text'} min={field.min} max={field.max} step={typeof field.default === 'number' ? 'any' : undefined} value={value ?? field.default ?? ''} onChange={event => onChange(typeof field.default === 'number' ? Number(event.target.value) : event.target.value)} /></label>;
+  return <>{field.key === 'flangeReferenceAngleDeg' && <div className="workflow-orientation-heading"><strong>法兰朝向限制</strong><small>绕世界 −Z 的方位角自由</small></div>}{field.key === 'tcpReferenceAngleDeg' && <div className="workflow-orientation-heading"><strong>TCP 朝向限制</strong><small>与法兰独立设置</small></div>}<label>{field.label}<small>{field.unit}</small><input type={typeof field.default === 'number' ? 'number' : 'text'} min={field.min} max={field.max} step={typeof field.default === 'number' ? 'any' : undefined} value={value ?? field.default ?? ''} onChange={event => { const parsed = typeof field.default === 'number' ? Number(event.target.value) : event.target.value; onChange(typeof parsed === 'number' && field.unit === '°' ? Math.max(field.min ?? 0, Math.min(field.max ?? 360, parsed)) : parsed); }} /></label>{field.key === 'tcpTiltLimitDeg' && <small className="workflow-orientation-hint">允许偏差设为 360° 即不限制该方向；法兰和 TCP 两项需分别设置。回 HOME 使用此节点的独立设置。修改后点击“应用到仿真”并重新规划。</small>}</>;
 }
 
-function WorkflowEditor({ scene, scenes, assets, selection, onDispatch }) {
+function TaskPlanningSettings({ scene, selection, busy, onChange }) {
+  const process = scene.process;
+  const tasks = process ? processTasks(process) : [];
+  const [taskId, setTaskId] = useState(selection?.type === 'task' ? selection.id : tasks.find(task => task.workpieceIds?.includes(selection?.id))?.id);
+  const task = tasks.find(item => item.id === taskId) || tasks[0];
+  if (!task) return <section className="process-config-planning"><p>请先在工艺仿真中创建任务。</p></section>;
+  const disabled = busy || ['running', 'paused'].includes(process.station?.state);
+  const operations = process.operations.filter(operation => operation.taskId ? operation.taskId === task.id : task.workpieceIds?.includes(operation.workpieceId));
+  const options = [
+    { key: 'ignoreProcessLimits', label: '屏蔽工艺姿态限制', description: '极端采样包含手动排除的点位，仍验证位置逆解和轴限位。' },
+    { key: 'ignorePlanningCollisions', label: '屏蔽干涉（仅仿真）', description: '碰撞和最小避障距离不阻断规划。报告仍记录干涉，轨迹仅供仿真回放。' },
+  ];
+  return <section className="process-config-planning" aria-label="任务规划设置">
+    <label className="process-config-task">仿真任务<select value={task.id} disabled={disabled} onChange={event => setTaskId(event.target.value)}>{tasks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+    {options.map(({ key, label, description }) => <div className="process-config-option" key={key}>
+      <div><strong>{label}</strong><p>{description}</p></div>
+      <ProcessSwitch label={label} checked={task[key] === true} disabled={disabled} onChange={checked => onChange(current => setTaskPlanningOption(current, task.id, key, checked))} />
+    </div>)}
+    {operations.some(operation => operation.ignoreProcessLimits) && <details className="process-config-overrides">
+      <summary>已应用的工序姿态设置</summary>
+      {operations.map(operation => <div className="process-config-option" key={operation.id}>
+        <div><strong>{operation.name}</strong><p>{process.workpieces.find(part => part.id === operation.workpieceId)?.name}</p></div>
+        <ProcessSwitch label={`屏蔽 ${operation.name}（${operation.id}）工艺姿态限制`} checked={operation.ignoreProcessLimits === true} disabled={disabled || task.ignoreProcessLimits === true} onChange={checked => onChange(current => ({
+          ...current, operations: current.operations.map(item => item.id === operation.id ? { ...item, ignoreProcessLimits: checked } : item), trajectories: {}, station: resetStation(),
+        }))} />
+      </div>)}
+    </details>}
+    <p className="process-config-planning-note">更改设置后请重新规划。</p>
+  </section>;
+}
+
+function WorkflowEditor({ scene, scenes, assets, selection, planningBusy, onPlanningChange, onDispatch }) {
   const [skills, setSkills] = useState(() => fallbackSkills.map(skill => ({ ...skill, parameters: fieldsForSkill(skill) })));
   const [library, setLibrary] = useState({ folders: [], workflows: [] });
   const [libraryTab, setLibraryTab] = useState('components');
@@ -125,7 +158,7 @@ function WorkflowEditor({ scene, scenes, assets, selection, onDispatch }) {
       setSkills(enriched); setLibrary(saved);
       let draft;
       try { draft = JSON.parse(sessionStorage.getItem(`robim-workflow-draft:${scene.id}`) || 'null'); } catch {}
-      const linked = scene.process?.workflow;
+      const linked = scene.process?.workflow || { id: scene.workflowRefs?.[0]?.workflowId };
       const initial = saved.workflows.find(item => item.id === linked?.id) || saved.workflows[0];
       if (draft && (!draft.id || saved.workflows.some(item => item.id === draft.id))) {
         loadTemplate(draft, enriched); setSavedSignature(draft.savedSignature); setSavedFolder(draft.savedFolder || null);
@@ -193,7 +226,8 @@ function WorkflowEditor({ scene, scenes, assets, selection, onDispatch }) {
 
   return <div className="workflow-builder">
     <aside className="workflow-library">
-      <div className="workflow-library-tabs" role="tablist" aria-label="工艺配置资源"><button type="button" role="tab" aria-selected={libraryTab === 'components'} onClick={() => setLibraryTab('components')}>组件库 <small>{skills.length}</small></button><button type="button" role="tab" aria-selected={libraryTab === 'workflows'} onClick={() => setLibraryTab('workflows')}>流程库 <small>{library.workflows.length}</small></button></div>
+      <div className="workflow-library-tabs" role="tablist" aria-label="工艺配置资源"><button type="button" role="tab" aria-selected={libraryTab === 'components'} onClick={() => setLibraryTab('components')}>组件库 <small>{skills.length}</small></button><button type="button" role="tab" aria-selected={libraryTab === 'workflows'} onClick={() => setLibraryTab('workflows')}>流程库 <small>{library.workflows.length}</small></button><button type="button" role="tab" aria-selected={libraryTab === 'planning'} onClick={() => setLibraryTab('planning')}>规划设置</button></div>
+      {libraryTab === 'planning' && <TaskPlanningSettings key={scene.id} scene={scene} selection={selection} busy={planningBusy} onChange={onPlanningChange} />}
       <div className="workflow-components-pane" hidden={libraryTab !== 'components'}><div className="workflow-library-list">{skills.map(skill => { const Icon = skill.icon || Settings2; return <button key={skill.type} type="button" className="workflow-library-item" draggable={!busy} disabled={busy || !ready} onDragStart={event => event.dataTransfer.setData('workflow-skill', skill.type)} onClick={() => addSkill(skill)}><Icon size={17} /><span><strong>{skill.label}</strong><small>{skill.description}</small></span><ChevronDown size={14} /></button>; })}</div><div className="workflow-library-note"><strong>组件与流程</strong><p>拖入组件并连接工艺步骤。切换到“流程库”管理分类、保存版本及下发仿真。</p><button type="button" className="workflow-open-library" onClick={() => setLibraryTab('workflows')}>进入流程库</button></div></div>
       <div className="workflow-flows-pane" hidden={libraryTab !== 'workflows'}><WorkflowLibraryPanel library={library} templateId={templateId} version={templateVersion} folderId={folderId} name={templateName} description={description} loopWorkpieces={loopWorkpieces} dirty={dirty} busy={busy || !ready}
         onName={setTemplateName} onDescription={setDescription} onLoop={setLoopWorkpieces} onFolder={setFolderId}

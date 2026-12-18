@@ -72,3 +72,19 @@
 .workflow-library button:focus-visible, .workflow-library input:focus-visible, .workflow-library select:focus-visible, .workflow-library textarea:focus-visible { outline: 2px solid #f4b68f; outline-offset: 1px; }
 @media (max-width: 1100px) { .workflow-builder { grid-template-columns: 270px minmax(240px, 1fr) 240px; } }
 @media (max-width: 800px) { .workflow-builder { display: flex; flex-direction: column; overflow: auto; } .workflow-library { height: 620px; min-height: 420px; max-height: 75vh; flex: none; } .workflow-components-pane .workflow-library-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); } .workflow-library-item { min-width: 0; } .workflow-library-details { flex-shrink: 1; min-height: 190px; max-height: 65%; } .workflow-canvas { min-height: 450px; flex: none; } .workflow-inspector { min-height: 200px; } .workflow-canvas-caption > small { display: none; } }
+
+.workflow-library-tabs > button { gap: 4px; white-space: nowrap; }
+.process-config-planning { min-height: 0; overflow: auto; display: grid; align-content: start; gap: 12px; padding: 16px 12px; font-size: 12px; }
+.process-config-task { display: grid; gap: 6px; font-weight: 600; }
+.process-config-task select { width: 100%; min-height: 32px; padding: 0 8px; border: 1px solid var(--bmj-border, #e4e8ec); border-radius: 6px; background: #fff; color: inherit; font: inherit; font-weight: normal; }
+.process-config-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px; padding: 12px; border: 1px solid var(--bmj-border, #e4e8ec); border-radius: 6px; background: #fff; }
+.process-config-option strong { line-height: 22px; }
+.process-config-option p, .process-config-planning-note { color: #595959; margin: 4px 0 0; line-height: 1.5; }
+.process-config-overrides > summary { cursor: pointer; }
+.process-config-overrides .process-config-option { margin-top: 6px; }
+.process-config-switch { position: relative; height: 22px; min-width: 52px; border: 0; border-radius: 100px; padding: 0 6px 0 21px; color: #fff; background: rgba(0, 0, 0, .25); cursor: pointer; font: inherit; font-size: 12px; line-height: 22px; }
+.process-config-switch[aria-checked="true"] { padding: 0 21px 0 6px; background: #ee6402; }
+.process-config-switch::before { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; }
+.process-config-switch[aria-checked="true"]::before { left: auto; right: 3px; }
+.process-config-switch:disabled { cursor: default; opacity: .6; }
+.process-config-switch:focus-visible { outline: 2px solid #ee6402; outline-offset: 2px; }

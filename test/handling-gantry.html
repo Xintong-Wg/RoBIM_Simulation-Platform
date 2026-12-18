@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8">
+  <title>上下料桁架规划验证</title>
+  <style>body { margin: 0; font: 14px sans-serif; } #viewport { position: relative; width: 100vw; height: 65vh; } pre { white-space: pre-wrap; margin: 20px; }</style>
+  <div id="viewport"></div>
+  <pre id="result">正在验证三维模型和逐轴运动规划…</pre>
+  <script type="module">
+    import { createViewport } from '/src/scene.js';
+    import { handlingGantryAsset, handlingGantryParameters } from '/parametricHandlingGantry.js';
+    import { assertSingleAxisTrajectory } from '/src/singleAxisMotion.js';
+    import { emptyProcess, operationPoints, operationSegmentWeights } from '/src/processSimulation.js';
+
+    const output = document.querySelector('#result');
+    try {
+      const asset = handlingGantryAsset();
+      const instance = { id: 'test-gantry', assetId: asset.id, name: asset.name, position: [0, 0, 0], rotation: [0, 0, 0], parameters: handlingGantryParameters(), snapPoints: asset.metadata.snapPoints, ...asset.metadata.instanceDefaults };
+      const viewport = createViewport(document.querySelector('#viewport'), {});
+      viewport.setInstances([instance]);
+      await viewport.add(instance, asset);
+      viewport.fit();
+      viewport.setCollisionSettings({ inflationMm: 0, sceneInflationMm: 0, toolInflationMm: 0 });
+      const process = emptyProcess();
+      const operation = { id: 'handling-test', name: '逐轴搬运验证', type: 'handling', robotId: instance.id, robotSystemId: 'handling_head_1', tcpToolId: 'handling-tcp-1', pickup: [6, 3, 2], place: [8, 4, 1.8], safeHeightMm: 100, returnHome: true };
+      const trajectory = await viewport.planProcessOperation(operation, operationPoints(operation, process));
+      assertSingleAxisTrajectory(trajectory);
+      trajectory.segmentWeights = operationSegmentWeights(operation, process, trajectory);
+      if (trajectory.axes.length !== 4 || !trajectory.home || trajectory.segments.length !== 7) throw new Error('搬运轨迹结构不完整');
+      const home = { ...operation, id: 'home-test', name: 'R 轴回 HOME 验证', type: 'home' };
+      const seed = { [`${instance.id}:handling_x_1`]: 7, [`${instance.id}:handling_y_1`]: 2, [`${instance.id}:handling_z_1`]: .8, [`${instance.id}:handling_r_1`]: 1 };
+      const homeTrajectory = await viewport.planProcessOperation(home, [{ position: [7.6, 2.5, 2.18], kind: 'home' }], seed);
+      assertSingleAxisTrajectory(homeTrajectory);
+      const rotation = homeTrajectory.axes.findIndex(axis => axis.jointName === 'handling_r_1');
+      if (homeTrajectory.start[rotation] !== 1 || homeTrajectory.points[0][rotation] !== 0) throw new Error('R 轴未正确回到 HOME');
+      output.textContent = JSON.stringify({ result: 'PASS', dimensions: instance.parameters, handlingAxes: trajectory.axes, handlingSegments: trajectory.segments.map(segment => segment.length), homeSamples: homeTrajectory.segments[0].length, checks: ['真实 WebGL 模型载入', '搬运点逆解与碰撞检查', '逐轴过渡及回 HOME', '手抓 R 轴独立到位'] }, null, 2);
+      document.body.dataset.result = 'pass';
+    } catch (error) {
+      output.textContent = `FAIL: ${error.stack || error.message}`;
+      document.body.dataset.result = 'fail';
+    }
+  </script>
+</html>

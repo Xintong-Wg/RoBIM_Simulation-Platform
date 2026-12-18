@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { projectPython } from './python.js';
+import { prepareFrontend, preparePython } from './prepare.js';
 
 const appRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const apiPort = Number(process.env.PORT || 4174);
@@ -9,6 +9,7 @@ const apiUrl = `http://localhost:${apiPort}/api/bootstrap`;
 let backend;
 let vite;
 let backendError;
+prepareFrontend(appRoot);
 
 async function apiReady() {
   try {
@@ -31,7 +32,7 @@ process.on('SIGTERM', () => { stop(); process.exit(143); });
 process.on('exit', stop);
 
 if (!(await apiReady())) {
-  backend = spawn(projectPython(appRoot), ['-m', 'uvicorn', 'server.app:app', '--host', '0.0.0.0', '--port', String(apiPort)], { cwd: appRoot, stdio: 'inherit' });
+  backend = spawn(preparePython(appRoot), ['-m', 'uvicorn', 'server.app:app', '--host', '0.0.0.0', '--port', String(apiPort)], { cwd: appRoot, stdio: 'inherit' });
   backend.on('error', error => { backendError = error; });
   const deadline = Date.now() + 30000;
   while (!(await apiReady())) {
@@ -44,7 +45,7 @@ if (!(await apiReady())) {
   console.log(`复用已运行的 API 服务：${apiUrl}`);
 }
 
-vite = spawn(process.execPath, [path.join(appRoot, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '0.0.0.0'], { cwd: appRoot, stdio: 'inherit' });
+vite = spawn(process.execPath, [path.join(appRoot, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '0.0.0.0', '--open'], { cwd: appRoot, stdio: 'inherit' });
 vite.on('error', error => { console.error(error); stop(); process.exitCode = 1; });
 vite.on('exit', (code, signal) => {
   backend?.kill();

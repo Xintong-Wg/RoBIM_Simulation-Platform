@@ -18,7 +18,7 @@ export function createMeasurement(scene, camera, container, onChange) {
     markers.length = 0;
     if (line) { scene.remove(line); line.geometry.dispose(); line = null; }
     label.hidden = true;
-    onChange(null);
+    onChange(null, null);
   };
 
   const pick = hit => {
@@ -44,13 +44,21 @@ export function createMeasurement(scene, camera, container, onChange) {
     markers.push(marker);
     if (points.length === 2) {
       const distance = points[0].distanceTo(points[1]);
+      const result = {
+        distance,
+        dx: Math.abs(points[1].x - points[0].x),
+        dy: Math.abs(points[1].y - points[0].y),
+        dz: Math.abs(points[1].z - points[0].z),
+      };
       line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(points), lineMaterial);
       line.renderOrder = 998;
       scene.add(line);
-      label.textContent = `${(distance * 1000).toFixed(2)} mm`;
+      label.textContent = mode === 'point'
+        ? `直线长度  ${(distance * 1000).toFixed(2)} mm\n${['dx', 'dy', 'dz'].map(axis => `${axis}  ${(result[axis] * 1000).toFixed(2)} mm`).join('\n')}`
+        : `${(distance * 1000).toFixed(2)} mm`;
       label.hidden = false;
-      onChange(distance);
-    } else onChange(null);
+      onChange(distance, result);
+    } else onChange(null, null);
     return true;
   };
 

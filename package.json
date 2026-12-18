@@ -1,16 +1,29 @@
 {
-  "name": "robim-scene-builder",
+  "name": "robim-simulation-platform",
   "version": "0.1.0",
-  "private": true,
+  "description": "RoBIM Simulation Platform desktop shell",
+  "main": "desktop/main.cjs",
   "type": "module",
+  "private": true,
   "scripts": {
+    "build:cutting": "node cutting_library/build.mjs",
+    "predev": "npm run build:cutting",
+    "prebuild": "npm run build:cutting",
+    "pretest": "npm run build:cutting",
+    "preserver": "npm run build:cutting",
+    "pack:cutting": "npm pack ./cutting_library --pack-destination ./cutting_library/dist",
     "dev": "node server/dev.js",
     "server": "node server/start.js",
     "test": "node --test",
     "build": "vite build",
-    "start": "npm run server"
+    "start": "npm run server",
+    "desktop:stage": "node scripts/stage_desktop_runtime.mjs",
+    "desktop:icon": "python scripts/make_app_icon.py",
+    "desktop:package": "npm run build && npm run desktop:icon && npm run desktop:stage && electron-builder --win nsis portable",
+    "desktop:dir": "npm run build && npm run desktop:icon && npm run desktop:stage && electron-builder --win dir"
   },
   "dependencies": {
+    "@robim/cutting-library": "file:cutting_library",
     "@xmldom/xmldom": "^0.9.8",
     "@xyflow/react": "^12.12.1",
     "dxf-parser": "^1.1.2",
@@ -24,6 +37,55 @@
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.7.0",
+    "electron": "^39.2.7",
+    "electron-builder": "^26.0.12",
     "vite": "^6.3.5"
+  },
+  "build": {
+    "appId": "com.robim.simulation.platform",
+    "productName": "RoBIM Simulation Platform",
+    "artifactName": "RoBIM-Simulation-Platform-${version}-${arch}.${ext}",
+    "asar": true,
+    "directories": {
+      "output": "release",
+      "buildResources": "desktop"
+    },
+    "files": [
+      "desktop/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "packaging/platform-runtime",
+        "to": "platform"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "desktop/robim-simulation-logo.ico",
+      "verifyUpdateCodeSignature": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "RoBIM Simulation Platform",
+      "runAfterFinish": true
+    }
   }
 }

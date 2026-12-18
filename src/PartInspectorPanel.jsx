@@ -2,6 +2,7 @@ import { Box, Trash2 } from 'lucide-react';
 import { ColorEditor } from './ColorEditor.jsx';
 import { JointControls, NumberField } from './InspectorPanel.jsx';
 import { materialTypes } from './materialAppearance.js';
+import { HANDLING_GANTRY_ASSET_ID, handlingGantryJoints } from '../parametricHandlingGantry.js';
 
 const axes = ['X', 'Y', 'Z'];
 
@@ -14,7 +15,8 @@ export function PartInspectorPanel({ instance, asset, selection, onUpdate, onRem
   const jointName = asset.urdfSystems?.externalAxes?.find(axis => axis.childLink === mainLink)?.jointName
     || system?.jointNames[system.linkNames.indexOf(mainLink)];
   const jointNames = selection.links.length > 1 && system?.baseLink === mainLink ? system.jointNames : jointName ? [jointName] : [];
-  const joints = asset.joints?.filter(joint => jointNames.includes(joint.name)) || [];
+  const definitions = asset.id === HANDLING_GANTRY_ASSET_ID ? handlingGantryJoints(instance.parameters) : asset.joints;
+  const joints = definitions?.filter(joint => jointNames.includes(joint.name)) || [];
   const color = instance.linkColorOverrides?.[mainLink]?.[state] || instance.colorOverrides?.[state] || asset.metadata?.states?.[state] || asset.metadata?.defaultColor || '#89939e';
   const material = instance.linkMaterialOverrides?.[mainLink]?.[state] || instance.materialOverrides?.[state] || { type: 'original', opacity: 1 };
   const materialType = materialTypes.some(item => item.value === material.type) ? material.type : 'original';

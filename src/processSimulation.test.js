@@ -100,12 +100,14 @@ test('DXF workpiece uses millimetres and cutting strategy adds safe transitions'
   assert.equal(workpiece.contours[0].closed, true);
   const points = operationPoints({ type: 'cutting', workpieceId: workpiece.id, safeHeightMm: 100 }, { workpieces: [workpiece] });
   assert.equal(points[0].kind, 'approach');
-  assert.equal(points.at(-1).kind, 'retract');
-  assert.equal(points[0].position[2], 0.11);
-  assert.deepEqual(points[1].position, points.at(-2).position);
+  assert.equal(points.at(-1).pointType, 'safe_exit');
+  assert.equal(points[0].position[2], 0.24);
+  assert.equal(points[1].kind, 'descend');
+  assert.equal(points.find(point => point.kind === 'pierce').position[2], 0.02);
+  assert.ok(points.every(point => point.processSource === 'cutting-library'));
 });
 
-test('separate DXF edges form a closed solid contour and one cutting lap', () => {
+test('separate DXF edges form a closed contour with library authored vertical knives', () => {
   const contours = stitchedContours([
     { points: [[0, 0], [1, 0]], closed: false },
     { points: [[1, 1], [1, 0]], closed: false },
@@ -116,22 +118,20 @@ test('separate DXF edges form a closed solid contour and one cutting lap', () =>
   assert.equal(contours[0].closed, true);
   const workpiece = { id: 'plate', thickness: 0.01, position: [0, 0, 0], contours };
   const points = operationPoints({ type: 'cutting', workpieceId: 'plate', safeHeightMm: 20 }, { workpieces: [workpiece] });
-  assert.equal(points.length, 7);
-  assert.deepEqual(points[1].position, points[5].position);
+  assert.ok(points.length > 7);
+  assert.equal(new Set(points.map(point => point.cutId)).size, 4);
   const direction = new THREE.Vector3(0, 0, 1).applyQuaternion(new THREE.Quaternion().fromArray(points[1].tcpQuaternion));
-  assert.ok(Math.abs(direction.z + Math.SQRT1_2) < 1e-9);
-  assert.ok(Math.abs(direction.y - Math.SQRT1_2) < 1e-9);
+  assert.ok(direction.distanceTo(new THREE.Vector3(0, 0, -1)) < 1e-9);
 });
 
-test('bevel angle edits the inward TCP orientation', () => {
+test('legacy fixed bevel angle cannot override unannotated library cuts', () => {
   const workpiece = parseDxfWorkpiece(dxf, 'plate.dxf', 10);
   const point = operationPoints({ type: 'cutting', workpieceId: workpiece.id, bevelAngleDeg: 30 }, { workpieces: [workpiece] })[1];
   const orientation = new THREE.Quaternion().fromArray(point.tcpQuaternion);
   const zAxis = new THREE.Vector3(0, 0, 1).applyQuaternion(orientation);
   const yAxis = new THREE.Vector3(0, 1, 0).applyQuaternion(orientation);
-  assert.ok(Math.abs(zAxis.z + 0.5) < 1e-9);
-  assert.ok(Math.abs(yAxis.z - Math.cos(Math.PI / 6)) < 1e-9);
-  assert.ok(zAxis.y > 0 && yAxis.y > 0);
+  assert.ok(zAxis.distanceTo(new THREE.Vector3(0, 0, -1)) < 1e-9);
+  assert.ok(Math.abs(yAxis.z) < 1e-9);
 });
 
 test('cutting pose limits allow separate TCP and flange tolerances', () => {
@@ -177,14 +177,14 @@ test('disabled tasks do not invalidate a running trajectory', () => {
   assert.equal(hasStaleActiveTrajectories({ ...process, trajectories: { cut: { version: processTrajectoryVersion - 1 } } }), true);
 });
 
-test('unreachable cutting points can be skipped without shifting point speeds', () => {
+test('library paths reject individual point skips and preserve authored sequence', () => {
   const workpiece = parseDxfWorkpiece(dxf, 'plate.dxf', 10);
   const operation = { type: 'cutting', workpieceId: workpiece.id, safeHeightMm: 20, disabledPointIndices: [2], pointSpeeds: { 3: 12 } };
   const process = { workpieces: [workpiece] };
-  assert.equal(allOperationPoints(operation, process).length, 7);
-  const points = operationPoints(operation, process);
-  assert.deepEqual(points.map(point => point.sourceIndex), [0, 1, 3, 4, 5, 6]);
-  assert.equal(points[2].speedMmS, 12);
+  const points = allOperationPoints(operation, process);
+  assert.ok(points.length > 7);
+  assert.throws(() => operationPoints(operation, process), /不能跳过单点/);
+  assert.equal(points[3].speedMmS, 12);
 });
 
 test('workpiece ABC rotation transforms cutting points and local safe direction', () => {
@@ -192,9 +192,9 @@ test('workpiece ABC rotation transforms cutting points and local safe direction'
   workpiece.position = [1, 2, 0.5];
   workpiece.rotation = [Math.PI / 2, 0, 0];
   const points = operationPoints({ type: 'cutting', workpieceId: workpiece.id, safeHeightMm: 100 }, { workpieces: [workpiece] });
-  const approach = new THREE.Vector3(...points[0].position);
-  const pierce = new THREE.Vector3(...points[1].position);
-  assert.ok(approach.clone().sub(pierce).distanceTo(new THREE.Vector3(0, -0.1, 0)) < 1e-9);
+  const approach = new THREE.Vector3(...points.find(point => point.kind === 'descend').position);
+  const pierce = new THREE.Vector3(...points.find(point => point.kind === 'pierce').position);
+  assert.ok(approach.clone().sub(pierce).distanceTo(new THREE.Vector3(0, -0.2, 0)) < 1e-9);
   assert.ok(Math.abs(pierce.z - 0.475) < 1e-9);
 });
 
@@ -227,6 +227,19 @@ test('cutting uses the planned placement exactly once before and after handling 
   const pointAfter = operationPoints(cutting, afterPlayback)[0].position;
   pointBefore.forEach((value, axis) => assert.ok(Math.abs(value - pointAfter[axis]) < 1e-9));
   assert.deepEqual(workpiece.position, loading.pickup);
+});
+
+test('planning later handling and other workpieces resolves preceding placements without double translation', () => {
+  const workpieces = [{ id: 'top', position: [0, 0, 0.1] }, { id: 'bottom', position: [0, 0, 0] }];
+  const load = { id: 'load', type: 'handling', workpieceId: 'top', pickup: [0, 0, 0.12], place: [2, 0, 1.02] };
+  const unload = { id: 'unload', type: 'handling', workpieceId: 'top', pickup: [2, 0, 1.02], place: [4, 0, 0.02], dependsOn: 'load' };
+  const next = { id: 'next', type: 'handling', workpieceId: 'bottom', dependsOn: 'unload' };
+  const process = { ...emptyProcess(), workpieces, operations: [next, unload, load] };
+  assert.deepEqual(workpieceForOperation(unload, process).position, [2, 0, 1]);
+  const removedTop = workpieceForOperation({ ...next, workpieceId: 'top' }, process);
+  removedTop.position.forEach((value, axis) => assert.ok(Math.abs(value - [4, 0, 0][axis]) < 1e-9));
+  const completed = { ...process, workpieces: [removedTop, workpieces[1]], station: { ...resetStation(), completed: ['load', 'unload'] } };
+  assert.deepEqual(workpieceForOperation({ ...next, workpieceId: 'top' }, completed).position, removedTop.position);
 });
 
 test('a handling operation created before cutting can select cutting as its predecessor', () => {
