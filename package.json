@@ -79,6 +79,7 @@
       "verifyUpdateCodeSignature": false
     },
     "nsis": {
+      "artifactName": "RoBIM-Simulation-Platform-${version}-Setup-${arch}.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
@@ -86,6 +87,9 @@
       "createStartMenuShortcut": true,
       "shortcutName": "RoBIM Simulation Platform",
       "runAfterFinish": true
+    },
+    "portable": {
+      "artifactName": "RoBIM-Simulation-Platform-${version}-Portable-${arch}.${ext}"
     }
   }
 }
