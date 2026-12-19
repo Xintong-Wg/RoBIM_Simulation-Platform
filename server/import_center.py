@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
+import tempfile
 import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from server.packages import MANIFEST_NAME, safe_relative_path, validate_manifest
+from server.packages import MANIFEST_NAME, reserved_component, safe_relative_path, validate_manifest
 
 PROJECT_FORMAT = 'robim-project'
 MAX_IMPORT_BYTES = 1024 * 1024 * 1024
@@ -37,10 +39,18 @@ def _write_json(path, value):
 
 def _zip_entries(archive):
     entries = []
+    seen = set()
+    if len(archive.filelist) > 5000 or sum(item.file_size for item in archive.filelist) > 2 * MAX_IMPORT_BYTES:
+        raise ValueError('ZIP 文件超过 5000 项或展开体积超过 2 GB')
     for info in archive.infolist():
+        name = info.filename.rstrip('/')
+        relative = safe_relative_path(name)
+        if (relative.as_posix() != name or name.casefold() in seen or stat.S_ISLNK(info.external_attr >> 16)
+                or info.flag_bits & 1 or any(part.endswith((' ', '.')) or reserved_component(part) for part in relative.parts)):
+            raise ValueError(f'ZIP 路径重复、加密或不安全：{name}')
+        seen.add(name.casefold())
         if info.is_dir():
             continue
-        safe_relative_path(info.filename)
         entries.append(info.filename)
     return entries
 
@@ -86,7 +96,7 @@ def _scene_summary(scene, existing_assets, packages_root):
             'tasks': len(tasks) if isinstance(tasks, list) else 0, 'warnings': warnings}
 
 
-def inspect_import(source_path, resources):
+def inspect_import(source_path, resources, plugin_root=None, *, station_conflict=None, trusted_sha256=''):
     source_path = Path(source_path)
     resources = Path(resources)
     existing_assets = set()
@@ -107,8 +117,20 @@ def inspect_import(source_path, resources):
         entries = _zip_entries(archive)
         names = set(entries)
         if MANIFEST_NAME in names:
+            if archive.getinfo(MANIFEST_NAME).file_size > 4 * 1024 ** 2:
+                raise ValueError('ZIP 清单过大')
             manifest = json.loads(archive.read(MANIFEST_NAME).decode('utf-8-sig'))
             validate_manifest(manifest)
+            if 'stationVersion' in manifest or any(name.startswith('processes/') for name in names):
+                from server.station_import import import_station
+                parent = resources.resolve().parent
+                if shutil.disk_usage(parent).free < sum(entry.file_size for entry in archive.filelist):
+                    raise ValueError(f'资源库所在磁盘空间不足，请释放空间后重试：{parent}')
+                with tempfile.TemporaryDirectory(prefix='robim-station-', dir=parent, ignore_cleanup_errors=True) as work:
+                    payload = Path(work) / 'payload'
+                    _extract_safe(source_path, payload)
+                    return import_station(payload, source_path, manifest, resources.resolve(), plugin_root,
+                                          station_conflict, trusted_sha256)
             return {'kind': 'package', 'format': manifest['kind'], 'name': manifest['name'],
                     'package': {'id': manifest['id'], 'name': manifest['name'], 'version': manifest['version'], 'kind': manifest['kind']}, 'warnings': []}
         project_manifest = None
@@ -245,13 +267,15 @@ def _import_bundle(extracted, resources, conflict, backup_root):
     return result
 
 
-def execute_import(source_path, resources, plugin_root, conflict='rename', package_installer=None):
+def execute_import(source_path, resources, plugin_root, conflict='rename', package_installer=None, trusted_sha256=''):
     if conflict not in ('rename', 'overwrite', 'skip'):
         raise ValueError('冲突策略无效')
     source_path = Path(source_path)
     resources = Path(resources)
     backup_root = resources / 'backups' / f'import-{datetime.now().strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:6]}'
-    inspection = inspect_import(source_path, resources)
+    inspection = inspect_import(source_path, resources, plugin_root, station_conflict=conflict, trusted_sha256=trusted_sha256)
+    if inspection['kind'] == 'station':
+        return inspection
     if inspection['kind'] == 'scene':
         scene = _read_json(source_path)
         result = {'kind': 'scene', 'scenes': [_install_scene(scene, resources, conflict, backup_root / 'scenes', [])], 'warnings': inspection.get('warnings', [])}

@@ -8,7 +8,7 @@ export function topDownWorkpieceIds(workpieces, workpieceIds) {
   const stacks = [];
   for (const [index, id] of workpieceIds.entries()) {
     const workpiece = byId.get(id);
-    if (!workpiece?.loadingZoneId || workpiece.rotation?.slice(0, 2).some(angle => Math.abs(angle) > 1e-6)) continue;
+    if (!workpiece || workpiece.rotation?.slice(0, 2).some(angle => Math.abs(angle) > 1e-6)) continue;
     let stack = stacks.find(group => group.zoneId === workpiece.loadingZoneId && Math.hypot(group.position[0] - workpiece.position[0], group.position[1] - workpiece.position[1]) < 0.001);
     if (!stack) {
       stack = { zoneId: workpiece.loadingZoneId, position: workpiece.position, entries: [] };

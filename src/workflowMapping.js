@@ -3,6 +3,7 @@ import { preferredTcpTool, sceneRobotSystems } from './robotSystems.js';
 import { destinationForZone, markerZones, nextDestination } from '../markerZone.js';
 import { sequenceWorkflowWorkpieces, topDownWorkpieceIds } from './workflowSequence.js';
 import * as THREE from 'three';
+import { fixtureFlipTrajectory, fixtureWorkpiecePose, prepareCopiedFixtureOperations } from './fixtureFlip.js';
 
 export function workflowNodeBinding(scene, workflow, data) {
   if (!data.bindingRole) return data;
@@ -25,7 +26,7 @@ export function workflowFromProcess(process, workpieceId = null) {
     if (operation.type === 'handling' && operation.pickup && operation.place && previousPlace) previousPlace = previousPlace.map((value, axis) => value + operation.place[axis] - operation.pickup[axis]);
   }
   const dataFor = operation => {
-    const parameterKeys = [...new Set(['ignoreProcessLimits', 'includeContourDemo', 'safeHeightMm', 'cutHeightMm', 'transitionLengthMm', 'maxAxisStepDeg', 'maxAngularSpeedDegS', 'flameDiameterMm', 'kerfWidthMm', 'arcExitExtensionMm', 'tcpToleranceDeg', 'flangeReferenceAngleDeg', 'flangeTiltLimitDeg', 'tcpReferenceAngleDeg', 'tcpTiltLimitDeg', 'pointSpeedMmS', 'travelSpeedMmS', 'useExternalAxes', 'tcpOffsetMm', 'externalAxisOffsets', 'handlingType', 'destinationMode', 'destinationZoneId', 'pickupAnchor', ...processStrategyParameterKeys(operation.type)])];
+    const parameterKeys = [...new Set(['ignoreProcessLimits', 'includeContourDemo', 'safeHeightMm', 'cutHeightMm', 'transitionLengthMm', 'maxAxisStepDeg', 'maxAngularSpeedDegS', 'flameDiameterMm', 'kerfWidthMm', 'arcExitExtensionMm', 'tcpToleranceDeg', 'flangeReferenceAngleDeg', 'flangeTiltLimitDeg', 'tcpReferenceAngleDeg', 'tcpTiltLimitDeg', 'pointSpeedMmS', 'travelSpeedMmS', 'useExternalAxes', 'tcpOffsetMm', 'externalAxisOffsets', 'handlingType', 'flatPickup', 'sortField', 'sortRoutes', 'destinationMode', 'destinationZoneId', 'pickupAnchor', ...processStrategyParameterKeys(operation.type)])];
     const parameters = Object.fromEntries(parameterKeys.filter(key => operation[key] !== undefined).map(key => [key, structuredClone(operation[key])]));
     if (operation.type === 'camera') for (const key of ['photoMs', 'computeMs']) parameters[key] = operation.camera?.[key] ?? operation[key] ?? defaultCameraSettings[key];
     if (operation.type === 'handling' && pickupBases.get(operation.id) && operation.pickup && operation.place) {
@@ -40,13 +41,21 @@ export function workflowFromProcess(process, workpieceId = null) {
       zone: operation.zone || '', interferenceZoneId: operation.interferenceZoneId || '',
       robotKey: operation.robotId && operation.robotSystemId ? `${operation.robotId}:${operation.robotSystemId}` : '',
       tcpToolId: operation.tcpToolId || '', parameters,
-      ...(operation.type === 'camera' ? { camera: operation.camera } : {}) };
+      ...(operation.type === 'camera' ? { camera: operation.camera } : {}),
+      ...(operation.type === 'fixture_flip' && operation.flip ? {
+        flip: operation.flip,
+        parameters: { ...parameters, flipAngleDeg: THREE.MathUtils.radToDeg(operation.flip.angle), flipSeconds: operation.flip.seconds },
+      } : {}) };
   };
   const existingWorkflow = process?.workflowsByWorkpiece?.[firstPartId] || process?.workflow;
   const existing = existingWorkflow?.nodes?.length ? existingWorkflow : null;
   const nodes = existing ? existing.nodes.map(node => {
     const operation = ordered.find(item => item.workflowNodeId === node.id);
-    return operation ? { ...node, data: { ...node.data, ...dataFor(operation) } } : node;
+    if (!operation) return node;
+    const data = dataFor(operation);
+    if (!node.data.bindingRole) return { ...node, data: { ...node.data, ...data } };
+    const parameters = Object.fromEntries(Object.keys(node.data.parameters || {}).map(key => [key, data.parameters[key] ?? node.data.parameters[key]]));
+    return { ...node, data: { ...node.data, name: data.name, parameters } };
   }) : ordered.map((operation, index) => ({ id: nodeId(operation), type: 'workflow',
     position: { x: 80 + (index % 3) * 250, y: 90 + Math.floor(index / 3) * 150 }, data: dataFor(operation) }));
   const nodeIds = new Set(nodes.map(node => node.id));
@@ -134,25 +143,44 @@ export function applyWorkflowToProcess(scene, assets, workflow, workpieceIds = n
       const parameters = node.data.parameters || {};
       const pickupBase = operations.filter(item => item.type === 'handling').reduce((position, item) => position.map((value, axis) => value + item.place[axis] - item.pickup[axis]), [...workpiece.position]);
       const anchorOffset = parameters.pickupAnchor === 'surface-center' ? new THREE.Vector3(...workpieceSurfaceCenter(workpiece)).applyEuler(workpieceRotation(workpiece)).toArray() : [0, 0, 0];
-      const pickup = pickupBase.map((value, axis) => value + anchorOffset[axis] + Number(parameters.pickupOffsetMm?.[axis] || 0) / 1000);
+      const boundHandling = node.data.handling;
+      const previousFlip = operations.findLast(item => item.type === 'fixture_flip')?.flip;
+      const fixedPickup = boundHandling?.pickup;
+      const rotatedPickup = fixedPickup && previousFlip && boundHandling.referenceAngle != null
+        ? fixtureWorkpiecePose({ position: fixedPickup, rotation: [0, 0, 0] }, previousFlip, previousFlip.angle - boundHandling.referenceAngle).position
+        : fixedPickup;
+      const pickup = rotatedPickup || pickupBase.map((value, axis) => value + anchorOffset[axis]
+        + (boundHandling?.pickupOffset?.[axis] || 0) + Number(parameters.pickupOffsetMm?.[axis] || 0) / 1000);
+      const flip = runtimeType === 'fixture_flip' ? {
+        ...node.data.flip,
+        angle: parameters.flipAngleDeg == null ? node.data.flip?.angle : THREE.MathUtils.degToRad(parameters.flipAngleDeg),
+        seconds: parameters.flipSeconds ?? node.data.flip?.seconds,
+      } : null;
+      if (flip) {
+        const initialAngle = scene.instances.find(item => item.id === flip.instanceId)?.jointValues?.[flip.jointName] ?? 0;
+        fixtureFlipTrajectory({ flip }, scene, assets, 1, initialAngle);
+      }
       const handlingType = parameters.handlingType === 'unloading' ? 'unloading' : 'loading';
       const destinationType = handlingType === 'unloading' ? 'unloading' : 'placement';
       const destinationMode = parameters.destinationMode === 'specified' ? 'specified' : 'auto';
       const destinationProcess = { ...process, operations: [...retainedOperations, ...created, ...operations] };
       const chosenZone = destinationMode === 'specified' ? markerZones(scene, destinationType).find(zone => zone.id === parameters.destinationZoneId) : null;
       if (runtimeType === 'handling' && destinationMode === 'specified' && !chosenZone) throw new Error(`${node.data.name || node.data.label} 指定的${handlingType === 'unloading' ? '下料点' : '放置点'}不存在，请重新选择`);
-      const destination = runtimeType === 'handling' ? chosenZone ? destinationForZone(destinationProcess, workpiece, destinationType, chosenZone, zone => zone.position) : nextDestination(scene, destinationProcess, workpiece, destinationType, zone => zone.position) : null;
-      const place = destination ? destination.position.map((value, axis) => value + pickup[axis] - pickupBase[axis]) : (Array.isArray(parameters.placeOffsetMm) ? pickup.map((value, axis) => value + Number(parameters.placeOffsetMm[axis] || 0) / 1000) : [pickup[0] + 1, pickup[1], pickup[2]]);
+      const destination = runtimeType === 'handling' && !boundHandling ? chosenZone ? destinationForZone(destinationProcess, workpiece, destinationType, chosenZone, zone => zone.position) : nextDestination(scene, destinationProcess, workpiece, destinationType, zone => zone.position) : null;
+      const route = parameters.sortRoutes?.[workpiece[parameters.sortField]];
+      const bin = boundHandling?.bins?.[route];
+      if (parameters.sortField && !bin) throw new Error(`工件「${workpiece.name}」字符码 ${workpiece[parameters.sortField] || '缺失'} 没有对应分拣框`);
+      const place = bin || boundHandling?.place || (destination ? destination.position.map((value, axis) => value + pickup[axis] - pickupBase[axis]) : (Array.isArray(parameters.placeOffsetMm) ? pickup.map((value, axis) => value + Number(parameters.placeOffsetMm[axis] || 0) / 1000) : [pickup[0] + 1, pickup[1], pickup[2]]));
       operations.push({ id: ids.get(nodeId), taskId: task.id, workpieceId, type: runtimeType,
-        name: node.data.name || node.data.label, workflowNodeId: nodeId, workflowTemplateId: workflow.id || null,
-        workflowVersion: workflow.version || 1, robotId: robot?.instanceId || '', robotSystemId: robot?.id || '', tcpToolId: tcpTool?.id || '',
+        name: bin ? `${node.data.name} → ${route}` : node.data.name || node.data.label, workflowNodeId: nodeId, workflowTemplateId: workflow.id || null,
+        workflowVersion: workflow.version || 1, robotId: flip || node.data.camera?.mount === 'tohand' ? '' : robot?.instanceId || '', robotSystemId: flip || node.data.camera?.mount === 'tohand' ? '' : robot?.id || '', tcpToolId: flip || node.data.camera?.mount === 'tohand' ? '' : tcpTool?.id || '',
         zone: node.data.zone || '', interferenceZoneId: node.data.interferenceZoneId || '', dependsOn: predecessors.length ? ids.get(predecessors[0]) : '', dependsOnIds: predecessors.map(id => ids.get(id)),
         safeHeightMm: strategy.defaults.safeHeightMm, ...(runtimeType === 'cutting' ? defaultCuttingPoseLimits : runtimeType === 'handling' ? { flangeTiltLimitDeg: defaultHandlingFlangeTiltDeg } : {}),
         pointSpeedMmS: strategy.defaults.pointSpeedMmS, travelSpeedMmS: strategy.defaults.travelSpeedMmS,
         ...processSettings(process, runtimeType === 'waiting' || runtimeType === 'home' ? 'handling' : runtimeType),
         ...(runtimeType === 'waiting' ? { safeHeightMm: 800, tcpOffsetMm: [0, 0, 800], externalAxisOffsets: {}, useExternalAxes: true } : {}),
         ...(runtimeType === 'home' ? { useExternalAxes: false } : {}),
-        ...parameters, pointSpeeds: {}, pickup: [...pickup], place,
+        ...parameters, ...(boundHandling?.railFollow ? { railFollow: boundHandling.railFollow } : {}), pointSpeeds: {}, pickup: [...pickup], place, ...(flip ? { flip } : {}),
         ...(runtimeType === 'handling' ? { handlingType, destinationType, destinationMode, destinationZoneId: destination?.zoneId || null } : {}),
         ...(runtimeType === 'camera' ? { camera: { ...defaultCameraSettings, ...node.data.camera, ...Object.fromEntries(['photoMs', 'computeMs'].map(key => [key, parameters[key] ?? node.data.camera?.[key] ?? processSettings(process, 'camera')[key]])) } } : {}) });
     }
@@ -164,10 +192,19 @@ export function applyWorkflowToProcess(scene, assets, workflow, workpieceIds = n
   const workflowsByWorkpiece = { ...process.workflowsByWorkpiece };
   for (const workpieceId of targetParts) workflowsByWorkpiece[workpieceId] = workflow;
   const replacedIds = new Map(process.operations.filter(operation => targetParts.has(operation.workpieceId)).map(operation => [operation.id, bindings[operation.workpieceId]?.[operation.workflowNodeId]]).filter(([, id]) => id));
+  for (const operation of process.operations) {
+    const newPredecessor = replacedIds.get(operation.dependsOn);
+    if (operation.fixtureOnly && newPredecessor) replacedIds.set(operation.id, newPredecessor);
+  }
   const operations = [...retained, ...created].map(operation => {
     const dependsOnIds = (operation.dependsOnIds?.length ? operation.dependsOnIds : operation.dependsOn ? [operation.dependsOn] : []).map(id => replacedIds.get(id) || id);
     return { ...operation, dependsOnIds, dependsOn: dependsOnIds[0] || '', workflowLoopDependencyIds: operation.workflowLoopDependencyIds?.map(id => replacedIds.get(id) || id) };
   });
-  return sequenceWorkflowWorkpieces(scene, { ...process, tasks, operations, workflow: targetParts.size === process.workpieces.length ? workflow : process.workflow, workflowsByWorkpiece, trajectories: {}, station: resetStation() });
+  const sequenced = sequenceWorkflowWorkpieces(scene, { ...process, tasks, operations,
+    workflow: targetParts.size === process.workpieces.length ? workflow : process.workflow,
+    workflowsByWorkpiece, plans: [], trajectories: {}, station: resetStation() });
+  return sequenced.operations.filter(operation => operation.type === 'fixture_flip' && !operation.fixtureOnly).length > 1
+    ? prepareCopiedFixtureOperations(sequenced, scene.instances)
+    : sequenced;
 }
 

@@ -123,7 +123,7 @@ def install_scene(directory, manifest, resources, available, validate_only=False
     if existing is None:
         write_document(path, scene)
     elif not existing.get('workflowRefs') and existing.get('process', {}).get('operations') == scene['process']['operations']:
-        write_document(path, {**existing, 'workflowRefs': references, 'workflowBindings': scene['workflowBindings']})
+        write_document(path, {**existing, 'workflowRefs': scene['workflowRefs'], 'workflowBindings': scene['workflowBindings']})
     return scene_id
 
 
@@ -131,6 +131,8 @@ def install_resources(source, resources, overwrite=False, plugin_root=None):
     resources = Path(resources).resolve()
     packages = resources / 'packages'
     def preflight(directory, manifest):
+        if 'stationVersion' in manifest:
+            raise ValueError('整站 ZIP 请从项目库的导入入口打开')
         registered = process_package_skills(packages)
         if manifest['kind'] == 'process-package':
             runtime_type = manifest.get('runtimeType') or manifest['id'].split('.')[-1]

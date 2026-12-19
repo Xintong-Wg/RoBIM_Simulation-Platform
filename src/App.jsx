@@ -18,6 +18,8 @@ import { TcpEditorDialog } from './TcpEditorDialog.jsx';
 import { buildProcessReport, operationErrorEntry } from './processReport.js';
 import { createProcessReportXlsx, processReportFileName } from './processReportExport.js';
 import { collisionSettings, editablePointField, emptyProcess, handlingWorkpiecePositionAtTime, hasStaleActiveTrajectories, isFixedCamera, operationJointSampleAtTime, operationPointSteps, operationPoints, operationSegmentWeights, operationZone, processTrajectoryVersion, resetSelectedProcessTasks, resetStation, selectedOperations, updateProcessSettings, planningWorkpiecePoses } from './processSimulation.js';
+import { fixtureFlipTrajectory, fixtureWorkpiecePose, isFixtureFlip } from './fixtureFlip.js';
+import ProjectImportDialog from './ProjectImportDialog.jsx';
 import { processPointPreview } from './processPointPreview.js';
 import { confirmWorkpiecePlacement, workpiecePlacementDraft } from './workpiecePlacement.js';
 import { ProcessButton, ProcessDialog } from './ProcessUi.jsx';
@@ -483,7 +485,7 @@ export default function App() {
   const applyPlaybackPose = (process, fraction = 0) => {
     if (workspaceTab !== 'process') return;
     if (pointPreviewRef.current && process?.station?.state !== 'running') { viewport.current?.setProcessJointValues(pointPreviewRef.current.updates); return; }
-    for (const part of process?.workpieces || []) viewport.current?.setProcessWorkpiecePosition(part.id, part.position);
+    for (const part of process?.workpieces || []) viewport.current?.setProcessWorkpiecePose(part.id, part);
     if (!process?.station || process.station.state === 'idle') { viewport.current?.setInstances(sceneRef.current.instances); return; }
     const updates = new Map();
     for (const trajectory of Object.values(process.trajectories || {})) for (const axis of trajectory.axes || []) {
@@ -508,6 +510,12 @@ export default function App() {
       if (!trajectory) continue;
       const sampleTime = (process.station.elapsed?.[operation.id] || 0) + fraction;
       const values = operationJointSampleAtTime(operation, process, trajectory, sampleTime);
+      if (isFixtureFlip(operation) && !operation.fixtureOnly && values) {
+        const part = process.workpieces.find(item => item.id === operation.workpieceId);
+        const angle = operation.flip.receiverJoint && sampleTime >= trajectory.steps[0]
+          ? Math.PI + values[1] : values[0] - trajectory.start[0];
+        if (part) viewport.current?.setProcessWorkpiecePose(part.id, fixtureWorkpiecePose(part, operation.flip, angle));
+      }
       const workpiecePosition = handlingWorkpiecePositionAtTime(operation, process, trajectory, sampleTime);
       if (workpiecePosition) carrying.push({ operation, fallback: workpiecePosition });
       applyValues(trajectory, values);
@@ -723,8 +731,7 @@ export default function App() {
       setSelectedPart(null);
       processStartPositionsRef.current.delete(imported.id);
     }
-    if (plugins.errors.length) setNotice(`部分工艺包未加载：${plugins.errors.map(item => `${item.id}（${item.error}）`).join('；')}`);
-    return savedScenes;
+    return plugins.errors;
   };
 
   const previewProjectImport = async file => {
@@ -749,16 +756,23 @@ export default function App() {
       const form = new FormData();
       form.append('file', projectImportFile);
       form.append('conflict', projectImportConflict);
+      if (projectImportPreview.kind === 'station') {
+        if (!event.currentTarget.elements.trusted.checked) return;
+        form.append('trustedSha256', projectImportPreview.sha256);
+      }
       const response = await api('/api/import/execute', { method: 'POST', body: form });
       const result = await response.json();
       const firstSceneId = result.scenes?.find(item => item.action !== 'skipped')?.id;
-      await refreshAfterProjectImport(firstSceneId);
+      const errors = firstSceneId || result.kind !== 'station' ? await refreshAfterProjectImport(firstSceneId) : [];
       const sceneCount = result.scenes?.filter(item => item.action !== 'skipped').length || 0;
       const packageName = result.package?.name ? `，工艺包「${result.package.name}」` : '';
       setProjectImportOpen(false);
       setProjectImportFile(null);
       setProjectImportPreview(null);
-      setNotice(`导入完成：${sceneCount} 个场景${packageName}${result.warnings?.length ? `；${result.warnings.length} 条提醒` : ''}`);
+      const message = result.kind === 'station'
+        ? (firstSceneId ? `已打开整站：${result.scenes[0].tasks} 个任务，${result.scenes[0].workpieces} 件零件，${result.scenes[0].trajectories} 条轨迹` : '已跳过同 ID 整站，原数据未修改')
+        : `导入完成：${sceneCount} 个场景${packageName}${result.warnings?.length ? `；${result.warnings.length} 条提醒` : ''}`;
+      setNotice(errors.length ? `已导入，但部分工艺包未加载：${errors.map(item => `${item.id}（${item.error}）`).join('；')}` : message);
     } catch (error) { setNotice(error.message); }
     finally { setProjectImportBusy(false); }
   };
@@ -1021,9 +1035,21 @@ export default function App() {
     throwIfPlanningAborted(signal);
     const process = currentScene.process || emptyProcess();
     const seedValues = {};
+    const fixtureAngles = new Map();
     const toolVisibility = playbackLinks({ ...process, station: {} }, currentScene.instances);
     const { trajectories, reachability, operations } = await planWorkflowOperations(process, async (operation, planningProcess) => {
         setLoading(`${process.workpieces.find(item => item.id === operation.workpieceId)?.name || '任务'} · ${operation.name} 路径规划中…`);
+        if (isFixtureFlip(operation)) {
+          const { instanceId, jointName } = operation.flip;
+          const key = JSON.stringify([instanceId, jointName]);
+          const previousAngle = fixtureAngles.get(key) ?? currentScene.instances.find(item => item.id === instanceId)?.jointValues?.[jointName] ?? 0;
+          const trajectory = fixtureFlipTrajectory(operation, currentScene, assetsRef.current, processTrajectoryVersion, previousAngle);
+          const end = trajectory.points.at(-1);
+          fixtureAngles.set(key, end[0]);
+          const joints = Object.fromEntries(trajectory.axes.map((axis, index) => [axis.jointName, end[index]]));
+          viewport.current.setProcessJointValues(new Map([[instanceId, joints]]));
+          return { trajectory, reachability: { pointCount: trajectory.points.length, axisCount: trajectory.axes.length } };
+        }
         if (!isFixedCamera(operation) && !operation.robotId) throw new Error('未指定执行机器人');
         const fixedPose = isFixedCamera(operation) ? viewport.current.processFixedCameraTcpPose(operation) : null;
         if (isFixedCamera(operation) && !fixedPose) throw new Error(`${operation.name} 绑定的场景相机 TCP 未加载或已失效`);
@@ -1052,7 +1078,7 @@ export default function App() {
         const points = operationPoints(planningOperation, planningProcess);
         if (!points.length) throw new Error('没有有效工艺点位');
         const planningWorkpieces = planningWorkpiecePoses(operation, planningProcess);
-        for (const workpiece of planningWorkpieces) viewport.current.setProcessWorkpiecePosition(workpiece.id, workpiece.position);
+        for (const workpiece of planningWorkpieces) viewport.current.setProcessWorkpiecePose(workpiece.id, workpiece);
         viewport.current.setPlaybackLinks(toolVisibility);
         const targetSeedValues = reusableOperationStartSeeds(planningOperation, points, planningProcess.trajectories);
         const trajectory = fixedPose ? { version: processTrajectoryVersion, axes: [], start: [], points: [[]], segments: [], tcpFrames: [fixedPose.quaternion], home: null, initialDistanceMm: 0, homeDistanceMm: 0, tcpToolId: fixedPose.tcpToolId, tcpToolName: fixedPose.name, fixedInstanceId: fixedPose.instanceId } : await viewport.current.planProcessOperation(planningOperation, points, operation.type === 'waiting' ? waitingSeedValues : seedValues, { signal, targetSeedValues });
@@ -1217,7 +1243,9 @@ export default function App() {
     {projectToEdit && <div className="modal-backdrop" onClick={() => setProjectToEdit(null)}><form className="import-modal project-edit-modal" role="dialog" aria-modal="true" aria-label="编辑项目信息" onClick={event => event.stopPropagation()} onSubmit={saveProjectDetails}><div className="modal-header"><div><small>PROJECT LIBRARY</small><h2>编辑项目信息</h2></div><button type="button" className="icon-button" onClick={() => setProjectToEdit(null)}><X size={18} /></button></div><label className="field-label">项目名称<input autoFocus required maxLength={100} value={projectDetails.name} onChange={event => setProjectDetails(current => ({ ...current, name: event.target.value }))} /></label><label className="field-label">项目描述<textarea rows={4} maxLength={1000} placeholder="描述项目用途或场景配置（选填）" value={projectDetails.description} onChange={event => setProjectDetails(current => ({ ...current, description: event.target.value }))} /></label><div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setProjectToEdit(null)}>取消</button><button className="accent-button">保存信息</button></div></form></div>}
     {projectToDelete && <div className="modal-backdrop" onClick={() => setProjectToDelete(null)}><div className="delete-modal" role="dialog" aria-modal="true" aria-label="删除项目" onClick={event => event.stopPropagation()}><div className="modal-header"><div><small>SCENE LIBRARY</small><h2>删除项目</h2></div><button className="icon-button" onClick={() => setProjectToDelete(null)}><X size={18} /></button></div><p>确定删除「{projectToDelete.name}」？资源库中的场景文件会被移除。</p><div className="modal-actions"><button className="ghost-button" onClick={() => setProjectToDelete(null)}>取消</button><button className="danger-confirm" onClick={deleteProject}>删除项目</button></div></div></div>}
     {assetToDelete && <div className="modal-backdrop" onClick={() => setAssetToDelete(null)}><div className="delete-modal" role="dialog" aria-modal="true" aria-label="删除设备资源" onClick={event => event.stopPropagation()}><div className="modal-header"><div><small>DEVICE LIBRARY</small><h2>删除设备资源</h2></div><button className="icon-button" onClick={() => setAssetToDelete(null)}><X size={18} /></button></div><p>确定删除「{assetToDelete.name}」及其资源文件？仍被项目使用的资源无法删除。</p><div className="modal-actions"><button className="ghost-button" onClick={() => setAssetToDelete(null)}>取消</button><button className="danger-confirm" onClick={deleteAsset}>删除资源</button></div></div></div>}
-    {projectImportOpen && <div className="modal-backdrop" onClick={() => !projectImportBusy && setProjectImportOpen(false)}><form className="import-modal project-import-modal" onClick={event => event.stopPropagation()} onSubmit={executeProjectImport}><div className="modal-header"><div><small>PROJECT IMPORT CENTER</small><h2>导入工艺、场景与仿真任务</h2></div><button type="button" className="icon-button" disabled={projectImportBusy} onClick={() => setProjectImportOpen(false)}><X size={18} /></button></div><div className="drop-zone"><Upload size={30} /><strong>选择场景 JSON、工艺包 ZIP 或项目 ZIP</strong><span>支持单个场景、工艺包，或包含 scenes / assets / workflows 的项目包</span><input type="file" accept=".json,.zip,.robim-project" onChange={event => previewProjectImport(event.target.files[0])} />{projectImportFile && <small>{projectImportFile.name}</small>}</div>{projectImportBusy && <p className="import-status">正在预检或导入，请稍候…</p>}{projectImportPreview && <div className="import-preview"><strong>预检结果：{projectImportPreview.name}</strong>{projectImportPreview.package ? <p>{projectImportPreview.package.kind} · v{projectImportPreview.package.version}</p> : <p>{projectImportPreview.scenes?.length || 0} 个场景{projectImportPreview.scenes?.[0]?.tasks ? ` · ${projectImportPreview.scenes[0].tasks} 个仿真任务` : ''}</p>}{projectImportPreview.warnings?.length > 0 && <ul>{projectImportPreview.warnings.slice(0, 5).map((warning, index) => <li key={index}>{warning}</li>)}</ul>}</div>}<label className="field-label">同名数据处理<select value={projectImportConflict} onChange={event => setProjectImportConflict(event.target.value)}><option value="rename">保留原数据，导入为副本（推荐）</option><option value="overwrite">覆盖并自动备份原数据</option><option value="skip">跳过同名数据</option></select></label><div className="modal-actions"><button type="button" className="ghost-button" disabled={projectImportBusy} onClick={() => setProjectImportOpen(false)}>取消</button><button className="accent-button" disabled={!projectImportPreview || projectImportBusy}>开始导入</button></div></form></div>}
+    {projectImportOpen && <ProjectImportDialog busy={projectImportBusy} file={projectImportFile} preview={projectImportPreview}
+      conflict={projectImportConflict} onConflict={setProjectImportConflict} onFile={previewProjectImport}
+      onSubmit={executeProjectImport} onClose={() => setProjectImportOpen(false)} />}
     {showImport && <div className="modal-backdrop" onClick={() => setShowImport(false)}><form className="import-modal" onClick={event => event.stopPropagation()} onSubmit={importAsset}><div className="modal-header"><div><small>DEVICE LIBRARY</small><h2>导入设备资源</h2></div><button type="button" className="icon-button" onClick={() => setShowImport(false)}><X size={18} /></button></div><div className="drop-zone"><Upload size={30} /><strong>选择 URDF、STL / STEP 及状态 JSON</strong><span>可一次选择多个文件；URDF 引用的网格请一起导入</span><input type="file" multiple accept=".urdf,.stl,.step,.stp,.json" onChange={event => setImportFiles([...event.target.files])} />{importFiles.length > 0 && <small>{importFiles.map(file => file.name).join(' · ')}</small>}</div><label className="field-label">资源名称<input value={importName} onChange={event => setImportName(event.target.value)} placeholder="留空则使用文件名" /></label><label className="field-label">网格原始单位<select value={importUnit} onChange={event => setImportUnit(event.target.value)}><option value="mm">毫米 mm</option><option value="m">米 m</option></select></label><div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setShowImport(false)}>取消</button><button className="accent-button" disabled={!importFiles.length}>导入设备资源库</button></div></form></div>}
   </div>;
 }

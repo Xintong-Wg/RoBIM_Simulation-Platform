@@ -23,6 +23,7 @@ function runtimeRoot() {
 }
 
 function dataRoot() {
+  if (process.env.ROBIM_DATA_DIR) return path.resolve(process.env.ROBIM_DATA_DIR);
   if (!app.isPackaged) return path.join(runtimeRoot(), 'resources');
   const base = process.platform === 'win32' && process.env.LOCALAPPDATA
     ? path.join(process.env.LOCALAPPDATA, 'RoBIM Simulation Platform')

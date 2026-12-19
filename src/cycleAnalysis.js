@@ -1,3 +1,4 @@
+import { isFixtureFlip } from './fixtureFlip.js';
 import { cameraSettings, isFixedCamera, isTransitPoint, operationPointSteps, operationPoints, processTrajectoryVersion, selectedOperations } from './processSimulation.js';
 import { buildPlaybackTimeline } from './processPlayback.js';
 import { robotSystemForOperation } from './robotSystems.js';
@@ -48,9 +49,9 @@ export function analyzeTaskCycle(process, task, instances = [], assets = []) {
       const durationSeconds = Math.max(0.5, steps.reduce((total, count) => total + count, 0) * 0.5);
       const robot = instances.find(item => item.id === operation.robotId);
       const system = robotSystemForOperation(operation, instances, assets);
-      if (!robot && !isFixedCamera(operation)) warnings.push(`${operation.name}：未指定或未找到执行机器人。`);
+      if (!robot && !isFixedCamera(operation) && !isFixtureFlip(operation)) warnings.push(`${operation.name}：未指定或未找到执行机器人。`);
       if (!planned && !isFixedCamera(operation)) warnings.push(`${operation.name}：尚无匹配的逆解轨迹，未计入机器人到首点及回 HOME 的移动。`);
-      const row = { operation, name: operation.name, robotName: isFixedCamera(operation) ? 'To-hand 固定相机' : system?.label || robot?.name || '未配置', pointCount: points.length, durationSeconds, axes: trajectory?.axes || [], planned, ...operationDetails(operation, points, steps, trajectory), startSeconds: null, endSeconds: null, waitSeconds: null, status: 'blocked' };
+      const row = { operation, name: operation.name, robotName: isFixtureFlip(operation) ? '翻面轴' : isFixedCamera(operation) ? 'To-hand 固定相机' : system?.label || robot?.name || '未配置', pointCount: points.length, durationSeconds, axes: trajectory?.axes || [], planned, ...operationDetails(operation, points, steps, trajectory), startSeconds: null, endSeconds: null, waitSeconds: null, status: 'blocked' };
       rows.push(row);
       trajectories[operation.id] = { ...saved, axes: row.axes, points: trajectory?.points || points.map(() => []), steps };
     } catch (error) {

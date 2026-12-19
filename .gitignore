@@ -6,6 +6,10 @@ __pycache__/
 # Build and release notes
 release/
 packaging/platform-runtime/
+packaging/node-compile-cache/
+packaging/robim-station-*/
+packaging/*.log
+packaging/t-*/
 *.blockmap
 *.nsis.7z
 # Local agent state and generated/private validation workspaces

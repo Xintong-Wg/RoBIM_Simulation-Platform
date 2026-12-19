@@ -22,7 +22,8 @@ async function apiResponse() {
 }
 
 if (await apiResponse()) throw new Error(`端口已在提供 HTTP 服务：${url}`);
-const child = spawn(python, ['-m', 'uvicorn', 'server.app:app', '--host', '0.0.0.0', '--port', String(port)], { cwd: appRoot, stdio: 'inherit' });
+const host = process.env.ROBIM_PACKAGED === '1' ? '127.0.0.1' : '0.0.0.0';
+const child = spawn(python, ['-m', 'uvicorn', 'server.app:app', '--host', host, '--port', String(port)], { cwd: appRoot, stdio: 'inherit' });
 child.on('error', error => { console.error(`无法启动 Python 后端（${python}）：${error.message}`); process.exitCode = 1; });
 child.on('exit', (code, signal) => { process.exitCode = code ?? (signal ? 1 : 0); });
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => child.kill(signal));

@@ -335,6 +335,12 @@ export function createProcessViewport(scene, { loadAsset = null } = {}) {
     },
     position(id) { return workpieces.get(id)?.position.clone() || null; },
     setWorkpiecePosition(id, position) { workpieces.get(id)?.position.set(...position); },
+    setWorkpiecePose(id, part) {
+      const group = workpieces.get(id);
+      if (!group) return;
+      group.position.set(...part.position);
+      group.rotation.copy(workpieceRotation(part));
+    },
     collisionMeshes(excludedId) {
       const meshes = [];
       for (const [id, group] of workpieces) if (id !== excludedId) group.traverse(node => { if (node.isMesh) meshes.push({ name: `零件 ${id}`, mesh: node }); });

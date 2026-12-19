@@ -1,0 +1,5 @@
+.import-modal.project-import-modal { width: min(520px, calc(100vw - 32px)); max-height: 92vh; overflow-y: auto; gap: 14px; }
+.project-import-modal .drop-zone { min-height: 110px; height: auto; padding: 16px; cursor: pointer; }
+.project-import-modal .import-preview { padding: 12px 14px; background: #edf2f5; font-size: 13px; line-height: 1.8; overflow-wrap: anywhere; }
+.project-import-modal .station-trust { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.6; }
+.project-import-modal .station-trust input { flex: none; width: 16px; height: 16px; accent-color: #df8521; }

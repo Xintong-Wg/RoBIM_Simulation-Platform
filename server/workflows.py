@@ -41,6 +41,9 @@ BUILTIN_SKILLS = [
         {'key': 'flangeTiltLimitDeg', 'label': '法兰目标夹角允许偏差', 'unit': '°', 'default': 360, 'min': 0, 'max': 360},
         {'key': 'tcpReferenceAngleDeg', 'label': 'TCP +Z 与世界 −Z 的目标夹角', 'unit': '°', 'default': 0, 'min': 0, 'max': 180},
         {'key': 'tcpTiltLimitDeg', 'label': 'TCP 目标夹角允许偏差', 'unit': '°', 'default': 45, 'min': 0, 'max': 360}]},
+    {'type': 'fixture_flip', 'label': '夹持翻转', 'description': '驱动已绑定的翻面夹具关节', 'parameters': [
+        {'key': 'flipAngleDeg', 'label': '目标翻转角', 'unit': '°', 'default': 180, 'min': -360, 'max': 360},
+        {'key': 'flipSeconds', 'label': '翻转时长', 'unit': 's', 'default': 5, 'min': .1}]},
     {'type': 'waiting', 'label': '等待点', 'description': 'TCP 抬升至等待位置并可偏移外部轴', 'parameters': [
         {'key': 'useExternalAxes', 'label': '启用外部轴', 'unit': '', 'default': True},
         {'key': 'tcpOffsetMm', 'label': 'TCP 偏移 XYZ', 'unit': 'mm', 'default': [0, 0, 800]},

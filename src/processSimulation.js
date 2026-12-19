@@ -1,3 +1,4 @@
+import { relaxedProcessThresholds } from './processThresholds.js';
 import { planningCheckpoint, throwIfPlanningAborted } from './planningCancellation.js';
 import { cuttingPoints, stitchedContours } from '@robim/cutting-library';
 export { parseDxfWorkpiece, stitchedContours } from '@robim/cutting-library';
@@ -6,9 +7,9 @@ import { jointEnvelope } from './jointEnvelope.js';
 import { solvePoseIK } from './poseIK.js';
 import { currentWorkpieceZone, markerCapacities, zoneOccupancy } from '../markerZone.js';
 import { motionAxesConflict, usesSingleAxisMotion } from './singleAxisMotion.js';
+import { fixtureWorkpiecePose, isFixtureFlip } from './fixtureFlip.js';
 import { getProcessStrategy, processStrategies, processStrategyDefaults, registerProcessStrategy } from './processStrategyRegistry.js';
 import './processPackages/index.js';
-import { relaxedProcessThresholds } from './processThresholds.js';
 export { getProcessStrategy, hasProcessStrategy, listProcessStrategies, processStrategies, processStrategyDefaults, processStrategyParameterKeys, processStrategyPoseDefaults, registerProcessStrategy } from './processStrategyRegistry.js';
 
 export const defaultCollisionSettings = { inflationMm: 100, sceneInflationMm: 100, toolInflationMm: 100, warningDistanceMm: 100, showCollision: false, showDistance: false };
@@ -18,7 +19,7 @@ export const defaultProcessSettings = {
   camera: { pointSpeedMmS: 200, photoMs: 500, computeMs: 1000, tcpToleranceDeg: 45, flangeTiltLimitDeg: 360, tcpReferenceAngleDeg: 0, tcpTiltLimitDeg: 45 },
 };
 export const emptyProcess = () => ({ tasks: [], workpieces: [], operations: [], plans: [], planner: { algorithm: 'RRTConnect', stepRad: 0.12 }, settings: Object.fromEntries(Object.keys(defaultProcessSettings).map(type => [type, processSettings(null, type)])), collision: { ...defaultCollisionSettings }, station: { state: 'idle', active: [], completed: [], elapsed: {} } });
-export const processTrajectoryVersion = 27;
+export const processTrajectoryVersion = 26;
 
 export function processSettings(process, type) {
   const strategy = getProcessStrategy(type);
@@ -324,7 +325,9 @@ registerProcessStrategy({
     const pickup = operation.pickup?.map(finite) || [0, 0, 0];
     const place = operation.place?.map(finite) || [1, 0, 0];
     const safe = Math.max(0.001, finite(operation.safeHeightMm) / 1000);
-    return [
+    const flat = operation.flatPickup && !operation.ignoreProcessLimits;
+    const height = Math.max(pickup[2], place[2]) + safe;
+    const points = [
       { kind: 'approach-pick', position: [pickup[0], pickup[1], pickup[2] + safe] },
       { kind: 'pick', position: pickup },
       { kind: 'lift', position: [pickup[0], pickup[1], pickup[2] + safe] },
@@ -332,6 +335,11 @@ registerProcessStrategy({
       { kind: 'place', position: place },
       { kind: 'retreat', position: [place[0], place[1], place[2] + safe] },
     ];
+    if (flat) for (const point of points) {
+      point.tcpQuaternion = [1, 0, 0, 0];
+      if (point.position !== pickup && point.position !== place) point.position[2] = height;
+    }
+    return points;
   },
 });
 registerProcessStrategy({
@@ -342,6 +350,14 @@ registerProcessStrategy({
     const base = operation.waitingPosition || operation.pickup || [0, 0, 0];
     const offset = (operation.tcpOffsetMm || [0, 0, 800]).map(value => finite(value) / 1000);
     return [{ kind: 'wait', position: operation.waitTargetPosition || base.map((value, axis) => value + offset[axis]) }];
+  },
+});
+registerProcessStrategy({
+  type: 'fixture_flip',
+  label: '夹持翻转',
+  defaults: { kind: 'utility', category: '辅助', zone: '双面打磨区' },
+  generate(operation, workpiece) {
+    return [{ kind: 'flip', position: operation.fixtureOnly ? operation.flip.pivot : fixtureWorkpiecePose(workpiece, operation.flip).position }];
   },
 });
 registerProcessStrategy({
@@ -372,8 +388,12 @@ export function planningWorkpiecePoses(operation, process) {
 export function workpieceForOperation(operation, process, preceding = precedingOperations(operation, process)) {
   const sourceWorkpiece = process.workpieces.find(item => item.id === operation.workpieceId);
   if (!sourceWorkpiece) return sourceWorkpiece;
-  const position = preceding.filter(item => getProcessStrategy(item.type)?.defaults.movesWorkpiece && item.workpieceId === operation.workpieceId && !process.station?.completed?.includes(item.id) && item.pickup && item.place).reduce((current, item) => current.map((value, axis) => value + item.place[axis] - item.pickup[axis]), [...sourceWorkpiece.position]);
-  return { ...sourceWorkpiece, position };
+  return preceding.filter(item => item.workpieceId === operation.workpieceId && !process.station?.completed?.includes(item.id))
+    .reduce((workpiece, item) => {
+      if (isFixtureFlip(item)) return item.fixtureOnly ? workpiece : fixtureWorkpiecePose(workpiece, item.flip);
+      if (!getProcessStrategy(item.type)?.defaults.movesWorkpiece || !item.pickup || !item.place) return workpiece;
+      return { ...workpiece, position: workpiece.position.map((value, axis) => value + item.place[axis] - item.pickup[axis]) };
+    }, sourceWorkpiece);
 }
 
 export function allOperationPoints(operation, process) {
@@ -692,9 +712,9 @@ export function resetStation() {
 }
 
 export function resetProcessWorkpieces(process, savedProcess, startPositions = new Map()) {
-  const positions = new Map(startPositions);
-  for (const part of savedProcess?.workpieces || []) positions.set(part.id, part.position);
-  return { ...process, workpieces: process.workpieces.map(part => positions.has(part.id) ? { ...part, position: [...positions.get(part.id)] } : part), trajectories: {}, station: resetStation() };
+  const poses = new Map([...startPositions].map(([id, position]) => [id, { position }]));
+  for (const part of savedProcess?.workpieces || []) poses.set(part.id, { position: part.position, rotation: part.rotation });
+  return { ...process, workpieces: process.workpieces.map(part => poses.has(part.id) ? { ...part, ...poses.get(part.id) } : part), trajectories: {}, station: resetStation() };
 }
 
 export function resetSelectedProcessTasks(process, savedProcess, startPositions = new Map()) {
@@ -702,10 +722,10 @@ export function resetSelectedProcessTasks(process, savedProcess, startPositions 
   const selectedParts = new Set(selectedTasks.flatMap(task => task.workpieceIds || []));
   const selectedIds = new Set(selectedOperations(process).map(operation => operation.id));
   const restored = resetProcessWorkpieces(process, savedProcess, startPositions);
-  const positions = new Map(restored.workpieces.map(part => [part.id, part.position]));
+  const parts = new Map(restored.workpieces.map(part => [part.id, part]));
   return {
     ...process,
-    workpieces: process.workpieces.map(part => selectedParts.has(part.id) && positions.has(part.id) ? { ...part, position: [...positions.get(part.id)] } : part),
+    workpieces: process.workpieces.map(part => selectedParts.has(part.id) ? parts.get(part.id) : part),
     trajectories: Object.fromEntries(Object.entries(process.trajectories || {}).filter(([id]) => !selectedIds.has(id))),
     station: { ...resetStation(), completed: (process.station?.completed || []).filter(id => !selectedIds.has(id)) },
   };
@@ -829,12 +849,14 @@ export function tickStation(process) {
     let duration = 1;
     try { duration = Math.max(1, operationPointSteps(operation, process, process.trajectories?.[operation.id]).reduce((total, steps) => total + steps, 0)); } catch { /* incomplete operation */ }
     if (elapsed[id] < duration) return true;
+    if (isFixtureFlip(operation) && !operation.fixtureOnly) placed.push(operation);
     completed.push(id);
     return false;
   });
   const workpieces = placed.length ? process.workpieces.map(workpiece => {
     const operation = placed.find(item => item.workpieceId === workpiece.id);
     if (!operation) return workpiece;
+    if (isFixtureFlip(operation)) return fixtureWorkpiecePose(workpiece, operation.flip);
     const trajectory = process.trajectories?.[operation.id];
     const pickup = trajectory?.tcpPositions?.[1] || operation.pickup;
     const place = trajectory?.tcpPositions?.[4] || operation.place;

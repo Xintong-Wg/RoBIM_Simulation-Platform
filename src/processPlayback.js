@@ -5,6 +5,7 @@ import { assertSingleAxisTrajectory } from './singleAxisMotion.js';
 import { checkSavedJoints } from './jointEnvelope.js';
 import { HANDLING_GANTRY_ASSET_ID } from '../parametricHandlingGantry.js';
 import { processStrategyPoseDefaults } from './processStrategyRegistry.js';
+import { fixtureFlipTrajectory, isFixtureFlip } from './fixtureFlip.js';
 
 export function playbackLinks(process, instances, fraction = 0) {
   const visibility = new Map();
@@ -36,6 +37,13 @@ export function validateProcessPlayback(process, scene, assets) {
   if (!operations.length) throw new Error('请先勾选至少一个有工序的任务');
   for (const operation of operations) {
     try {
+      if (isFixtureFlip(operation)) {
+        const expected = fixtureFlipTrajectory(operation, scene, assets, processTrajectoryVersion);
+        const stored = process.trajectories?.[operation.id];
+        if (!stored || stored.version !== expected.version
+          || JSON.stringify(stored.fixtureFlip) !== JSON.stringify(expected.fixtureFlip)) throw new Error('翻面轨迹需要重新规划');
+        continue;
+      }
       if (!isFixedCamera(operation) && !operation.robotId) throw new Error('尚未指定执行机器人');
       if (!operationPoints(operation, process).length) throw new Error('没有可执行点位');
       if ((operation.dependsOnIds?.length ? operation.dependsOnIds : operation.dependsOn ? [operation.dependsOn] : []).some(id => process.operations.some(item => item.id === id) && !operations.some(item => item.id === id))) throw new Error('依赖未勾选任务中的工序');

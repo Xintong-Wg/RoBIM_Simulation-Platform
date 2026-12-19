@@ -21,6 +21,8 @@ PLATFORM_CAPABILITIES = frozenset({
     'urdf-joints-v1',
     'single-axis-motion',
     'dynamic-esm-plugins',
+    'fixture-flip-v1',
+    'station-zip-v1',
 })
 PACKAGE_KINDS = {'platform-master', 'process-package', 'device-asset', 'scene-package', 'project-bundle'}
 PACKAGE_ID_PATTERN = re.compile(r'^[a-z0-9][a-z0-9._-]{1,79}$')
@@ -43,6 +45,10 @@ def digest_file(path):
         for block in iter(lambda: stream.read(1024 * 1024), b''):
             checksum.update(block)
     return checksum.hexdigest()
+
+
+def reserved_component(name):
+    return bool(re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?', name, re.I))
 
 
 def safe_relative_path(name):
@@ -86,7 +92,7 @@ def validate_manifest(manifest):
             raise ValueError(f'包 {package_id} 依赖 {dependency.get("id")} 缺少合法 kind')
     if kind == 'process-package':
         runtime_type = manifest.get('runtimeType') or package_id.split('.')[-1].replace('.', '-')
-        if not RUNTIME_TYPE_PATTERN.match(str(runtime_type)) or runtime_type in {'decision', 'handling', 'cutting', 'camera', 'waiting', 'home'}:
+        if not RUNTIME_TYPE_PATTERN.match(str(runtime_type)) or runtime_type in {'decision', 'handling', 'cutting', 'camera', 'waiting', 'home', 'fixture_flip'}:
             raise ValueError(f'工艺包 {package_id} 的 runtimeType 非法或为保留类型: {runtime_type}')
         entry = manifest.get('entry', 'path.mjs')
         if not str(entry).endswith('.mjs'):
@@ -101,7 +107,9 @@ def validate_manifest(manifest):
         if not isinstance(item, dict):
             raise ValueError(f'包 {package_id} 的文件条目无效')
         relative = safe_relative_path(item.get('path'))
-        if relative.as_posix() in seen or relative.name == MANIFEST_NAME:
+        embedded = (kind == 'scene-package' and manifest.get('stationVersion') == 1 and
+                    len(relative.parts) == 3 and relative.parts[0] == 'processes')
+        if relative.as_posix() in seen or (relative.name == MANIFEST_NAME and not embedded):
             raise ValueError(f'包 {package_id} 文件重复或包含清单自身: {relative}')
         seen.add(relative.as_posix())
         if not isinstance(item.get('sha256'), str) or not SHA256_PATTERN.match(item['sha256']):

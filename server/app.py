@@ -324,7 +324,7 @@ async def preview_import(file: UploadFile = File(...)):
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
             stream.write(data)
             temporary_path = Path(stream.name)
-        result = inspect_import(temporary_path, RESOURCE_ROOT)
+        result = await asyncio.to_thread(inspect_import, temporary_path, RESOURCE_ROOT, SKILLS_ROOT)
         result['filename'] = safe_upload_name(file.filename)
         result['size'] = len(data)
         result['canImport'] = True
@@ -337,7 +337,7 @@ async def preview_import(file: UploadFile = File(...)):
 
 
 @app.post('/api/import/execute', status_code=201)
-async def execute_import_file(file: UploadFile = File(...), conflict: str = Form('rename')):
+async def execute_import_file(file: UploadFile = File(...), conflict: str = Form('rename'), trustedSha256: str = Form('')):
     if not file.filename:
         raise HTTPException(400, '请选择要导入的文件')
     data = await file.read(MAX_IMPORT_BYTES + 1)
@@ -349,8 +349,8 @@ async def execute_import_file(file: UploadFile = File(...), conflict: str = Form
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
             stream.write(data)
             temporary_path = Path(stream.name)
-        return execute_import(temporary_path, RESOURCE_ROOT, SKILLS_ROOT, conflict=conflict,
-                              package_installer=install_resources)
+        return await asyncio.to_thread(execute_import, temporary_path, RESOURCE_ROOT, SKILLS_ROOT, conflict=conflict,
+                                       package_installer=install_resources, trusted_sha256=trustedSha256)
     except (ValueError, json.JSONDecodeError, zipfile.BadZipFile) as error:
         raise HTTPException(400, f'导入失败：{error}') from error
     finally:

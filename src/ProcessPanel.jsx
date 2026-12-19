@@ -13,6 +13,7 @@ import { createZoneWorkflow } from './zoneWorkflow.js';
 import { applyWorkflowToProcess } from './workflowMapping.js';
 import { flangePlanningOrientation, tcpPlanningOrientation } from './planningOrientation.js';
 import { ProcessButton } from './ProcessUi.jsx';
+import { prepareCopiedFixtureOperations } from './fixtureFlip.js';
 import { copyProcessItems } from './processCopy.js';
 import { CuttingImportDialog } from './CuttingImportDialog.jsx';
 
@@ -89,7 +90,7 @@ export function ProcessTaskTree({ scene, pinnedPaths, onTogglePath, assets = [],
   const copy = (item, options) => {
     try {
       const result = copyProcessItems({ ...scene, process }, item, { initialParts, startPositions, centerFor: zoneCenter, ...options });
-      onChange(result.process);
+      onChange(prepareCopiedFixtureOperations(result.process, scene.instances));
       onSelect(result.selection);
       onItemDeleted?.();
       setBatchCopy(null);
@@ -217,6 +218,7 @@ function OperationEditor({ operation, process, executableIds, scene, assets, onC
     return () => cancelAnimationFrame(frame);
   }, [open, selectedPoint, operation.id, view, pointIK?.loading]);
   const camera = cameraSettings(operation);
+  const cameraTcpOrientation = tcpPlanningOrientation(operation);
   const cameraResult = process.trajectories?.[operation.id]?.cameraResult?.pose ? process.trajectories[operation.id].cameraResult : null;
   const robots = sceneRobotSystems(scene.instances, assets);
   const fixedCameraTools = fixedCameraTcpTools(scene.instances, assets);
@@ -268,6 +270,11 @@ function OperationEditor({ operation, process, executableIds, scene, assets, onC
     {operation.type === 'cutting' && <><p className="process-help">坡口角度、范围与姿态由图纸标注确定；开启轮廓演示时补齐未标注边；关闭后仅执行图纸坡口刀路。工艺库生成安全进出点，平台规划空程。</p><label className="workflow-check-field"><input type="checkbox" checked={operation.includeContourDemo !== false} onChange={event => patch({ includeContourDemo: event.target.checked, disabledPointIndices: [] })} />走轮廓边演示路径</label><label className="process-field">切割高度 / mm<input type="number" min="0.1" max="100" step="0.1" value={operation.cutHeightMm ?? 10} onChange={event => patch({ cutHeightMm: Number(event.target.value) })} /></label><label className="process-field">转角过渡距离 / mm<input type="number" min="0.1" value={operation.transitionLengthMm ?? 20} onChange={event => patch({ transitionLengthMm: Number(event.target.value) })} /></label></>}
     {operation.type === 'handling' && <><label className="process-field">搬运类型<select value={operation.handlingType || (operation.destinationType === 'unloading' ? 'unloading' : 'loading')} onChange={event => { const handlingType = event.target.value; const destinationType = handlingType === 'unloading' ? 'unloading' : 'placement'; const destination = nextDestination(scene, process, process.workpieces.find(item => item.id === operation.workpieceId), destinationType, zoneCenter); patch({ handlingType, destinationType, destinationMode: 'auto', destinationZoneId: destination?.zoneId || null, place: destination?.position || operation.place }); }}><option value="loading">上料</option><option value="unloading">下料</option></select></label><label className="process-field">搬运终点<select value={operation.destinationMode === 'specified' ? operation.destinationZoneId || '' : ''} onChange={event => { const zone = scene.instances.find(item => item.id === event.target.value); const destinationType = (operation.handlingType || 'loading') === 'unloading' ? 'unloading' : 'placement'; const destination = zone && destinationForZone(process, process.workpieces.find(item => item.id === operation.workpieceId), destinationType, zone, zoneCenter); patch(zone ? { destinationMode: 'specified', destinationType, destinationZoneId: zone.id, place: destination.position } : { destinationMode: 'auto' }); }}><option value="">自动轮询{(operation.handlingType || 'loading') === 'unloading' ? '下料区' : '放置区'}</option>{markerZones(scene, (operation.handlingType || 'loading') === 'unloading' ? 'unloading' : 'placement').map(zone => <option key={zone.id} value={zone.id}>{zone.name}</option>)}</select></label></>}
     </>}
+    {operation.type === 'camera' && !isFixedCamera(operation) && <div className="process-camera-limits"><strong>TCP 限制范围</strong>{[
+      ['tcpToleranceDeg', '成像方向允许误差', operation.tcpToleranceDeg ?? 45, 180],
+      ['tcpReferenceAngleDeg', 'TCP +Z 与世界 −Z 的目标夹角', cameraTcpOrientation.angleDeg, 180],
+      ['tcpTiltLimitDeg', 'TCP 目标夹角允许偏差', cameraTcpOrientation.toleranceDeg, 360],
+    ].map(([key, label, value, maximum]) => <label className="process-field" key={key}>{label} / °<input type="number" min="0" max={maximum} value={value} onChange={event => patch({ [key]: Math.max(0, Math.min(maximum, Number(event.target.value) || 0)) })} /></label>)}<p className="process-help">自动拍照面向工件表面，绕成像轴的旋转自由；指定目标姿态时约束完整姿态。允许偏差设为 360° 可取消 TCP 目标夹角范围限制。</p></div>}
     {view === 'points' && <>
     {pointError && <p className="process-help" role="alert">{pointError}</p>}
     {operation.type === 'cutting' && operation.disabledPointIndices?.length > 0 && <button onClick={() => patch({ disabledPointIndices: [] })}>恢复完整工艺库刀路（清除旧的逐点跳过）</button>}
