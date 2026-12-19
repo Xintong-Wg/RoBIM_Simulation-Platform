@@ -27,6 +27,7 @@ from server.packages import (MANIFEST_NAME, check_compatibility, list_packages,
 from server.test_parts import build_test_parts_document
 from server.workflow_library import WorkflowLibrary
 from server.resource_install import install_resources
+from server.import_center import MAX_IMPORT_BYTES, execute_import, inspect_import
 from server.postprocessors import generate_fanuc_program, post_archive, send_fanuc_program
 from server.scene_assets import extract_scene_asset
 from server.handling_gantry import handling_gantry_asset
@@ -310,6 +311,51 @@ def workflow_skills():
 def get_packages():
     return list_packages(PACKAGES_ROOT)
 
+@app.post('/api/import/preview')
+async def preview_import(file: UploadFile = File(...)):
+    if not file.filename:
+        raise HTTPException(400, '请选择要导入的文件')
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(data) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, '导入文件不能超过 1 GB')
+    suffix = Path(file.filename).suffix or '.bin'
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
+            stream.write(data)
+            temporary_path = Path(stream.name)
+        result = inspect_import(temporary_path, RESOURCE_ROOT)
+        result['filename'] = safe_upload_name(file.filename)
+        result['size'] = len(data)
+        result['canImport'] = True
+        return result
+    except (ValueError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+        raise HTTPException(400, f'导入预检失败：{error}') from error
+    finally:
+        if temporary_path:
+            temporary_path.unlink(missing_ok=True)
+
+
+@app.post('/api/import/execute', status_code=201)
+async def execute_import_file(file: UploadFile = File(...), conflict: str = Form('rename')):
+    if not file.filename:
+        raise HTTPException(400, '请选择要导入的文件')
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(data) > MAX_IMPORT_BYTES:
+        raise HTTPException(413, '导入文件不能超过 1 GB')
+    suffix = Path(file.filename).suffix or '.bin'
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as stream:
+            stream.write(data)
+            temporary_path = Path(stream.name)
+        return execute_import(temporary_path, RESOURCE_ROOT, SKILLS_ROOT, conflict=conflict,
+                              package_installer=install_resources)
+    except (ValueError, json.JSONDecodeError, zipfile.BadZipFile) as error:
+        raise HTTPException(400, f'导入失败：{error}') from error
+    finally:
+        if temporary_path:
+            temporary_path.unlink(missing_ok=True)
 
 @app.post('/api/packages/install', status_code=201)
 async def install_resource_package(file: UploadFile = File(None), sourceDir: str = Form(''), overwrite: bool = Form(False)):
@@ -696,7 +742,3 @@ def frontend(path: str):
 
 
 seed_assets()
-
-
-
-

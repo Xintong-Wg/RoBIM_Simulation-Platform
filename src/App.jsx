@@ -195,6 +195,11 @@ export default function App() {
   const [importFiles, setImportFiles] = useState([]);
   const [importName, setImportName] = useState('');
   const [importUnit, setImportUnit] = useState('mm');
+  const [projectImportOpen, setProjectImportOpen] = useState(false);
+  const [projectImportFile, setProjectImportFile] = useState(null);
+  const [projectImportPreview, setProjectImportPreview] = useState(null);
+  const [projectImportConflict, setProjectImportConflict] = useState('rename');
+  const [projectImportBusy, setProjectImportBusy] = useState(false);
   const [simulationSpeed, setSimulationSpeed] = useState(1);
   const [playbackTime, setPlaybackTime] = useState(0);
   const planningControllerRef = useRef(null);
@@ -699,6 +704,65 @@ export default function App() {
       setNotice('整场景 URDF 已导出');
     } catch (error) { setNotice(error.message); }
   };
+  const refreshAfterProjectImport = async importedSceneId => {
+    const [data, plugins] = await Promise.all([
+      api('/api/bootstrap').then(response => response.json()),
+      loadInstalledProcessPackages().catch(error => ({ loaded: [], skipped: [], errors: [{ id: 'plugin-loader', error: error.message }] })),
+    ]);
+    setAssets(data.assets);
+    const savedScenes = data.scenes.map(item => {
+      const saved = withRobotBaseSnaps(item, data.assets);
+      const process = saved.process;
+      return process && !process.station ? { ...saved, process: { ...emptyProcess(), ...process, station: resetStation() } } : saved;
+    });
+    setScenes(savedScenes);
+    const imported = importedSceneId && savedScenes.find(item => item.id === importedSceneId);
+    if (imported) {
+      setScene(imported);
+      setSelectedId(null);
+      setSelectedPart(null);
+      processStartPositionsRef.current.delete(imported.id);
+    }
+    if (plugins.errors.length) setNotice(`部分工艺包未加载：${plugins.errors.map(item => `${item.id}（${item.error}）`).join('；')}`);
+    return savedScenes;
+  };
+
+  const previewProjectImport = async file => {
+    if (!file) return;
+    setProjectImportFile(file);
+    setProjectImportPreview(null);
+    setProjectImportBusy(true);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const response = await api('/api/import/preview', { method: 'POST', body: form });
+      setProjectImportPreview(await response.json());
+    } catch (error) { setNotice(error.message); }
+    finally { setProjectImportBusy(false); }
+  };
+
+  const executeProjectImport = async event => {
+    event.preventDefault();
+    if (!projectImportFile || !projectImportPreview) return;
+    setProjectImportBusy(true);
+    try {
+      const form = new FormData();
+      form.append('file', projectImportFile);
+      form.append('conflict', projectImportConflict);
+      const response = await api('/api/import/execute', { method: 'POST', body: form });
+      const result = await response.json();
+      const firstSceneId = result.scenes?.find(item => item.action !== 'skipped')?.id;
+      await refreshAfterProjectImport(firstSceneId);
+      const sceneCount = result.scenes?.filter(item => item.action !== 'skipped').length || 0;
+      const packageName = result.package?.name ? `，工艺包「${result.package.name}」` : '';
+      setProjectImportOpen(false);
+      setProjectImportFile(null);
+      setProjectImportPreview(null);
+      setNotice(`导入完成：${sceneCount} 个场景${packageName}${result.warnings?.length ? `；${result.warnings.length} 条提醒` : ''}`);
+    } catch (error) { setNotice(error.message); }
+    finally { setProjectImportBusy(false); }
+  };
+
   const importAsset = async event => {
     event.preventDefault();
     if (!importFiles.length) return;
@@ -1057,7 +1121,7 @@ export default function App() {
     <div className={`workspace ${workspaceTab === 'process' ? 'process-mode' : ''}`} hidden={workspaceTab === 'simplify' || workspaceTab === 'process-config'}>
       {workspaceTab === 'process' && <ProcessTaskTree scene={scene} pinnedPaths={pinnedPaths} onTogglePath={togglePath} initialParts={scenes.find(item => item.id === scene.id)?.process?.workpieces} startPositions={processStartPositionsRef.current.get(scene.id)} assets={assets} selection={processSelection} onSelect={setProcessSelection} onExportWorkpiece={downloadWorkpieceData} onChange={change => setScene(current => ({ ...current, process: typeof change === 'function' ? change(current.process || emptyProcess()) : change }))} onNotice={setNotice} onItemDeleted={() => { setProcessPoint(null); setProcessSnap(null); }} zoneCenter={zone => viewport.current?.linkWorldMatrix(zone.id) ? new THREE.Vector3().setFromMatrixPosition(viewport.current.linkWorldMatrix(zone.id)).toArray() : zone.position} />}
       <aside className={`library-panel ${mobilePanel === 'library' ? 'mobile-open' : ''}`} hidden={workspaceTab === 'process'}>
-        <div className="panel-top"><div className="panel-title"><FolderOpen size={17} /> {activeTab === 'assets' ? '设备资源库' : '项目库'}</div>{activeTab === 'assets' && <button className="icon-button" title="导入设备资源" onClick={() => setShowImport(true)}><Plus size={18} /></button>}</div>
+        <div className="panel-top"><div className="panel-title"><FolderOpen size={17} /> {activeTab === 'assets' ? '设备资源库' : '项目库'}</div>{activeTab === 'assets' ? <button className="icon-button" title="导入设备资源" onClick={() => setShowImport(true)}><Plus size={18} /></button> : <button className="icon-button" title="导入工艺、场景或仿真任务" onClick={() => setProjectImportOpen(true)}><Upload size={17} /></button>}</div>
         <div className="tabs"><button className={activeTab === 'assets' ? 'active' : ''} onClick={() => setActiveTab('assets')}>设备资源库 <b>{assets.length}</b></button><button className={activeTab === 'scenes' ? 'active' : ''} onClick={() => setActiveTab('scenes')}>项目库 <b>{scenes.length}</b></button></div>
         {activeTab === 'assets' ? <>
           <div className="asset-group-tabs" role="tablist" aria-label="资源分类">{assetGroups.map(group => <button key={group.id} type="button" role="tab" aria-selected={activeAssetGroup === group.id} className={activeAssetGroup === group.id ? 'active' : ''} onClick={() => setActiveAssetGroup(group.id)}>{group.label}<span>{assets.filter(asset => (asset.group || defaultAssetGroup(asset)) === group.id).length}</span></button>)}</div>
@@ -1153,6 +1217,7 @@ export default function App() {
     {projectToEdit && <div className="modal-backdrop" onClick={() => setProjectToEdit(null)}><form className="import-modal project-edit-modal" role="dialog" aria-modal="true" aria-label="编辑项目信息" onClick={event => event.stopPropagation()} onSubmit={saveProjectDetails}><div className="modal-header"><div><small>PROJECT LIBRARY</small><h2>编辑项目信息</h2></div><button type="button" className="icon-button" onClick={() => setProjectToEdit(null)}><X size={18} /></button></div><label className="field-label">项目名称<input autoFocus required maxLength={100} value={projectDetails.name} onChange={event => setProjectDetails(current => ({ ...current, name: event.target.value }))} /></label><label className="field-label">项目描述<textarea rows={4} maxLength={1000} placeholder="描述项目用途或场景配置（选填）" value={projectDetails.description} onChange={event => setProjectDetails(current => ({ ...current, description: event.target.value }))} /></label><div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setProjectToEdit(null)}>取消</button><button className="accent-button">保存信息</button></div></form></div>}
     {projectToDelete && <div className="modal-backdrop" onClick={() => setProjectToDelete(null)}><div className="delete-modal" role="dialog" aria-modal="true" aria-label="删除项目" onClick={event => event.stopPropagation()}><div className="modal-header"><div><small>SCENE LIBRARY</small><h2>删除项目</h2></div><button className="icon-button" onClick={() => setProjectToDelete(null)}><X size={18} /></button></div><p>确定删除「{projectToDelete.name}」？资源库中的场景文件会被移除。</p><div className="modal-actions"><button className="ghost-button" onClick={() => setProjectToDelete(null)}>取消</button><button className="danger-confirm" onClick={deleteProject}>删除项目</button></div></div></div>}
     {assetToDelete && <div className="modal-backdrop" onClick={() => setAssetToDelete(null)}><div className="delete-modal" role="dialog" aria-modal="true" aria-label="删除设备资源" onClick={event => event.stopPropagation()}><div className="modal-header"><div><small>DEVICE LIBRARY</small><h2>删除设备资源</h2></div><button className="icon-button" onClick={() => setAssetToDelete(null)}><X size={18} /></button></div><p>确定删除「{assetToDelete.name}」及其资源文件？仍被项目使用的资源无法删除。</p><div className="modal-actions"><button className="ghost-button" onClick={() => setAssetToDelete(null)}>取消</button><button className="danger-confirm" onClick={deleteAsset}>删除资源</button></div></div></div>}
+    {projectImportOpen && <div className="modal-backdrop" onClick={() => !projectImportBusy && setProjectImportOpen(false)}><form className="import-modal project-import-modal" onClick={event => event.stopPropagation()} onSubmit={executeProjectImport}><div className="modal-header"><div><small>PROJECT IMPORT CENTER</small><h2>导入工艺、场景与仿真任务</h2></div><button type="button" className="icon-button" disabled={projectImportBusy} onClick={() => setProjectImportOpen(false)}><X size={18} /></button></div><div className="drop-zone"><Upload size={30} /><strong>选择场景 JSON、工艺包 ZIP 或项目 ZIP</strong><span>支持单个场景、工艺包，或包含 scenes / assets / workflows 的项目包</span><input type="file" accept=".json,.zip,.robim-project" onChange={event => previewProjectImport(event.target.files[0])} />{projectImportFile && <small>{projectImportFile.name}</small>}</div>{projectImportBusy && <p className="import-status">正在预检或导入，请稍候…</p>}{projectImportPreview && <div className="import-preview"><strong>预检结果：{projectImportPreview.name}</strong>{projectImportPreview.package ? <p>{projectImportPreview.package.kind} · v{projectImportPreview.package.version}</p> : <p>{projectImportPreview.scenes?.length || 0} 个场景{projectImportPreview.scenes?.[0]?.tasks ? ` · ${projectImportPreview.scenes[0].tasks} 个仿真任务` : ''}</p>}{projectImportPreview.warnings?.length > 0 && <ul>{projectImportPreview.warnings.slice(0, 5).map((warning, index) => <li key={index}>{warning}</li>)}</ul>}</div>}<label className="field-label">同名数据处理<select value={projectImportConflict} onChange={event => setProjectImportConflict(event.target.value)}><option value="rename">保留原数据，导入为副本（推荐）</option><option value="overwrite">覆盖并自动备份原数据</option><option value="skip">跳过同名数据</option></select></label><div className="modal-actions"><button type="button" className="ghost-button" disabled={projectImportBusy} onClick={() => setProjectImportOpen(false)}>取消</button><button className="accent-button" disabled={!projectImportPreview || projectImportBusy}>开始导入</button></div></form></div>}
     {showImport && <div className="modal-backdrop" onClick={() => setShowImport(false)}><form className="import-modal" onClick={event => event.stopPropagation()} onSubmit={importAsset}><div className="modal-header"><div><small>DEVICE LIBRARY</small><h2>导入设备资源</h2></div><button type="button" className="icon-button" onClick={() => setShowImport(false)}><X size={18} /></button></div><div className="drop-zone"><Upload size={30} /><strong>选择 URDF、STL / STEP 及状态 JSON</strong><span>可一次选择多个文件；URDF 引用的网格请一起导入</span><input type="file" multiple accept=".urdf,.stl,.step,.stp,.json" onChange={event => setImportFiles([...event.target.files])} />{importFiles.length > 0 && <small>{importFiles.map(file => file.name).join(' · ')}</small>}</div><label className="field-label">资源名称<input value={importName} onChange={event => setImportName(event.target.value)} placeholder="留空则使用文件名" /></label><label className="field-label">网格原始单位<select value={importUnit} onChange={event => setImportUnit(event.target.value)}><option value="mm">毫米 mm</option><option value="m">米 m</option></select></label><div className="modal-actions"><button type="button" className="ghost-button" onClick={() => setShowImport(false)}>取消</button><button className="accent-button" disabled={!importFiles.length}>导入设备资源库</button></div></form></div>}
   </div>;
 }
