@@ -1,0 +1,27 @@
+{
+  "name": "test6-demo-scenes",
+  "version": "1.0.0",
+  "source": "release/test6-data/scenes",
+  "scenes": [
+    {
+      "name": "华锐重工-龙门站",
+      "id": "5620f06a-0f6f-447e-a80a-efdc4f8c1ccf"
+    },
+    {
+      "name": "金诚信",
+      "id": "fe2a853c-cd5f-48cf-a340-7babc52a7bc7"
+    },
+    {
+      "name": "招商船厂龙门站",
+      "id": "77daa3b7-2191-485d-8ad6-5bda8c6bd23f"
+    },
+    {
+      "name": "华锐重工-小件标站",
+      "id": "ca7fd60b-adc8-476e-8ed8-51f136572fc1"
+    },
+    {
+      "name": "招商船厂坡口倒棱站",
+      "id": "bc22de55-af70-4b5e-aa0e-5ffe6303b3d4"
+    }
+  ]
+}
